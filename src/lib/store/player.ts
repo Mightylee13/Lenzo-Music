@@ -580,20 +580,24 @@ function installMediaSessionHandlers() {
 function updateMediaSession(track: Track, resolved: ResolvedAudio | null) {
   if (typeof window === "undefined" || !("mediaSession" in navigator)) return;
   try {
+    const artworkSrc = track.artwork || resolved?.artwork || "";
     navigator.mediaSession.metadata = new MediaMetadata({
       title: track.title,
       artist: track.artist,
       album: track.album ?? "Lenzo Music",
-      artwork: [
-        { src: track.artwork ?? resolved?.artwork, sizes: "512x512", type: "image/jpeg" },
-      ],
+      artwork: artworkSrc
+        ? [{ src: artworkSrc, sizes: "512x512", type: "image/jpeg" }]
+        : [],
     });
-    // iOS quirk (esp. standalone PWA): assigning metadata can drop the
-    // action handlers — always re-arm AFTER the metadata is set.
-    installMediaSessionHandlers();
-    navigator.mediaSession.playbackState = "playing";
+    // Honest state: the element knows. The `playing` listener flips this
+    // the moment sound actually flows.
+    navigator.mediaSession.playbackState = audio && !audio.paused ? "playing" : "paused";
   } catch {
     /* unsupported */
+  } finally {
+    // iOS quirk (esp. standalone PWA): assigning metadata can drop the
+    // action handlers — always re-arm, even when the metadata set failed.
+    installMediaSessionHandlers();
   }
 }
 
@@ -634,6 +638,11 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
     status: "resolving",
     isPlaying: false,
   });
+
+  // Claim the OS now-playing card from the first tap, before the resolve
+  // finishes — a late card lets the last music app used keep the control
+  // center, and its card then steals the user's play button.
+  updateMediaSession(track, null);
 
   try {
     // Prefer the device's stored copy of this song when it exists: the

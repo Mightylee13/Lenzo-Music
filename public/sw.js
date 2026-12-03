@@ -25,15 +25,19 @@ const AUDIO_MAX_ENTRIES = 250;
 const NAV_CACHE = "lenzo-nav-v1";
 const NAV_MAX_ENTRIES = 300;
 
-/* NO skipWaiting, NO clients.claim. When a new worker takes control
-   mid-session, every in-flight response the previous worker was piping is
-   orphaned — the live audio stream dies with the page still showing
-   "playing" (silent, position preserved, only pause+play recovers). That
-   is exactly what happened after every deploy: the updated worker
-   installed and claimed the open app on first use. A new worker now just
-   waits; it takes over on the next cold start (app closed and reopened).
-   Cache eviction still runs here, and the caches are shared between
-   versions, so nothing is lost by waiting. */
+/* NO unconditional skipWaiting, NO clients.claim. When a new worker takes
+   control mid-session, every in-flight response the previous worker was
+   piping is orphaned — the live audio stream dies with the page still
+   showing "playing". Instead the PAGE promotes a waiting worker through
+   the SKIP_WAITING message, but only while no music is playing (see
+   ServiceWorkerBoot). Cache eviction still runs here, and the caches are
+   shared between versions, so nothing is lost by waiting. */
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
+});
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
