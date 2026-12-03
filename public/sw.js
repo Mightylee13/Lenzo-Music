@@ -47,6 +47,18 @@ self.addEventListener("activate", (event) => {
 
 /* ---------------- helpers: audio cache ---------------- */
 
+/**
+ * Live audio byte-pipes. While a song streams, page traffic shares the
+ * phone's thin pipe with it — enough navigation traffic stalls the
+ * stream, the element goes silent and the OS hands the now-playing slot
+ * to another app. Two mitigations live in this worker:
+ *   - image fetches yield briefly while audio bytes are in flight;
+ *   - a range-less full-file copy (download / post-song cache warm)
+ *     waits out the live stream before starting.
+ */
+let rangedAudioInFlight = 0;
+let audioBytesInFlight = 0;
+
 function isStreamRequest(url) {
   return (
     url.pathname === "/api/music/stream" &&
@@ -187,6 +199,53 @@ function navKey(url, isRsc) {
   return new Request(clean, { method: "GET" });
 }
 
+/* ---------------- helpers: api payload micro-cache ---------------- */
+
+const API_MICRO_TTL_MS = 30000;
+
+function isArtistAlbumApi(url) {
+  return (
+    url.pathname.startsWith("/api/music/artist/") ||
+    url.pathname.startsWith("/api/music/album/")
+  );
+}
+
+/**
+ * 30-second copy of an artist/album payload. The page warm-up (touch/hover
+ * on a link) populates it; the navigation's own request then costs zero
+ * bytes. Catalogue data only — no user state — so 30s of staleness is
+ * invisible, and the server cache underneath is 5 minutes anyway.
+ */
+async function apiMicroCache(req, url) {
+  const cacheKey = url.pathname + url.search;
+  try {
+    const cache = await caches.open(NAV_CACHE);
+    const hit = await cacheMatchNav(cache, cacheKey);
+    if (hit) {
+      const at = Number(hit.headers.get("x-sw-cached-at") || 0);
+      if (at && Date.now() - at < API_MICRO_TTL_MS) return hit;
+    }
+    const res = await fetch(req);
+    if (res && res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
+      const bytes = await res.arrayBuffer();
+      const headers = new Headers(res.headers);
+      headers.set("x-sw-cached-at", String(Date.now()));
+      headers.set("content-length", String(bytes.byteLength));
+      void cache
+        .put(cacheKey, new Response(bytes.slice(0), { status: 200, headers }))
+        .then(() => trimCache(NAV_CACHE, NAV_MAX_ENTRIES))
+        .catch(() => {});
+      return new Response(bytes, { status: 200, headers });
+    }
+    return res;
+  } catch {
+    return fetch(req).catch(() => new Response(JSON.stringify({ error: "offline" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" },
+    }));
+  }
+}
+
 /* ---------------- fetch routing ---------------- */
 
 self.addEventListener("fetch", (event) => {
@@ -209,7 +268,23 @@ self.addEventListener("fetch", (event) => {
         // and seeking never waits for the file. (This handler used to
         // await the cache write before responding, which stalled every
         // first play until the ENTIRE song had downloaded.)
-        const live = fetch(req).catch(() => fetch(url.toString()));
+        const rangeHeader = req.headers.get("range");
+
+        // A range-less full-file copy while a song streams (the 15s
+        // post-song cache warm, the download button) waits a few seconds
+        // so the live stream keeps first claim on the pipe.
+        if (!rangeHeader && rangedAudioInFlight > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 4000));
+        }
+
+        audioBytesInFlight++;
+        if (rangeHeader) rangedAudioInFlight++;
+        const live = fetch(req)
+          .catch(() => fetch(url.toString()))
+          .finally(() => {
+            audioBytesInFlight--;
+            if (rangeHeader) rangedAudioInFlight--;
+          });
 
         // NO background full-file download while the song streams. A
         // second download of the same file alongside the live stream
@@ -220,7 +295,6 @@ self.addEventListener("fetch", (event) => {
         // cacheTrackAudio) — and range-less requests right here (the
         // download button, that same warm-up) still store their own
         // response: the live body IS the full file, no second fetch.
-        const rangeHeader = req.headers.get("range");
         let store;
         if (!rangeHeader) {
           store = live
@@ -240,8 +314,33 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 2) Same-origin navigation/static caching (offline route access).
+  // 2) Images yield to the music: while song bytes are being piped
+  //     through this worker, hold image fetches for a beat — navigation
+  //     artwork otherwise shares the phone's thin pipe with the stream
+  //     and stalls it (this is how songs died on artist pages).
+  if (req.destination === "image" && audioBytesInFlight > 0 && !isStreamRequest(url)) {
+    const nextImage = url.origin === self.location.origin && url.pathname.startsWith("/_next/image");
+    event.respondWith(
+      new Promise((resolve) => {
+        setTimeout(() => {
+          resolve(nextImage ? cacheFirst(req, req.url) : fetch(req));
+        }, 900);
+      })
+    );
+    return;
+  }
+
+  // 3) Same-origin navigation/static caching (offline route access).
   if (url.origin !== self.location.origin) return;
+
+  // 3.5) Artist/album payloads: the link warm-up fetches these a beat
+  //     before the tap commits, so a short-lived worker copy makes the
+  //     page's own request a zero-byte hit — one download instead of two
+  //     on the phone's pipe, and the audio stream keeps the bandwidth.
+  if (isArtistAlbumApi(url)) {
+    event.respondWith(apiMicroCache(req, url));
+    return;
+  }
 
   if (url.pathname.startsWith("/_next/static/") || url.pathname.startsWith("/_next/image")) {
     event.respondWith(cacheFirst(req, req.url));
