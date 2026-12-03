@@ -51,8 +51,36 @@ function isStreamRequest(url) {
 }
 
 function audioKey(url) {
-  const tid = new URLSearchParams(url.search).get("tid");
-  return new URL(AUDIO_KEY_PREFIX + encodeURIComponent(tid), self.location.origin).toString();
+  const params = new URLSearchParams(url.search);
+  const tid = params.get("tid");
+  // The quality preference is part of the identity: a cached 256 kbps
+  // copy must never be served when the user switched to 96 (or back).
+  const q = params.get("q");
+  const suffix = q ? `__q${q}` : "";
+  return new URL(AUDIO_KEY_PREFIX + encodeURIComponent(tid) + suffix, self.location.origin).toString();
+}
+
+/**
+ * The preferred entry first. OFFLINE only: fall back to any stored copy of
+ * the same track (bare legacy key or another quality) — a song at the
+ * "wrong" bitrate beats no song. Online, a miss is a miss so a quality
+ * switch re-downloads at the requested bitrate.
+ */
+async function audioCacheHit(cache, key, url) {
+  const direct = await cache.match(key);
+  if (direct) return direct;
+  if (self.navigator.onLine === false) {
+    const tid = new URLSearchParams(url.search).get("tid");
+    if (tid) {
+      const prefix = AUDIO_KEY_PREFIX + encodeURIComponent(tid);
+      for (const k of await cache.keys()) {
+        if (!new URL(k.url).pathname.startsWith(prefix)) continue;
+        const hit = await cache.match(k);
+        if (hit) return hit;
+      }
+    }
+  }
+  return null;
 }
 
 async function evictAudioIfNeeded() {
@@ -68,7 +96,7 @@ async function evictAudioIfNeeded() {
 
 /** Slice a cached full response to answer a Range request. */
 async function sliceCached(cache, key, request) {
-  const hit = await cache.match(key);
+  const hit = await audioCacheHit(cache, key, request.url);
   if (!hit) return null;
   const range = request.headers.get("range");
   if (!range) return hit;

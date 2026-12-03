@@ -127,18 +127,24 @@ export interface AudioCacheEntry {
   artist?: string;
 }
 
-/** Every song stored on THIS device, with per-song sizes and names. */
+/** Cache keys carry a quality suffix (/__audio__/<tid>__q256) — strip it. */
+function trackIdFromKey(pathname: string): string {
+  const raw = decodeURIComponent(pathname.slice(AUDIO_KEY_PREFIX.length));
+  return raw.replace(/__q\d+$/, "");
+}
+
+/** Every song stored on THIS device, with per-song sizes and names. Quality variants of the same song merge into one row. */
 export async function listAudioCacheEntries(): Promise<AudioCacheEntry[]> {
   if (typeof caches === "undefined") return [];
   try {
     const cache = await caches.open(AUDIO_CACHE);
     const keys = await cache.keys();
     const meta = readCacheMeta();
-    const entries: AudioCacheEntry[] = [];
+    const byId = new Map<string, AudioCacheEntry>();
     for (const key of keys) {
       const url = new URL(key.url);
       if (!url.pathname.startsWith(AUDIO_KEY_PREFIX)) continue;
-      const trackId = decodeURIComponent(url.pathname.slice(AUDIO_KEY_PREFIX.length));
+      const trackId = trackIdFromKey(url.pathname);
       let bytes = 0;
       const res = await cache.match(key);
       if (res) {
@@ -146,9 +152,15 @@ export async function listAudioCacheEntries(): Promise<AudioCacheEntry[]> {
         if (Number.isFinite(len) && len > 0) bytes = len;
         else bytes = (await res.blob()).size;
       }
+      const existing = byId.get(trackId);
+      if (existing) {
+        existing.bytes += bytes;
+        continue;
+      }
       const m = meta[trackId];
-      entries.push({ trackId, bytes, title: m?.title, artist: m?.artist });
+      byId.set(trackId, { trackId, bytes, title: m?.title, artist: m?.artist });
     }
+    const entries = [...byId.values()];
     entries.sort((a, b) => {
       const an = a.title || a.trackId;
       const bn = b.title || b.trackId;
@@ -160,11 +172,18 @@ export async function listAudioCacheEntries(): Promise<AudioCacheEntry[]> {
   }
 }
 
-/** Delete ONE song from this device. Returns true when an entry was removed. */
+/** Delete ONE song from this device — every stored quality of it. Returns true when an entry was removed. */
 export async function deleteAudioCacheEntry(trackId: string): Promise<boolean> {
   if (typeof caches === "undefined" || !trackId) return false;
   try {
-    const removed = await caches.delete(`/__audio__/${encodeURIComponent(trackId)}`);
+    const cache = await caches.open(AUDIO_CACHE);
+    const prefix = `${AUDIO_KEY_PREFIX}${encodeURIComponent(trackId)}`;
+    let removed = false;
+    for (const key of await cache.keys()) {
+      const url = new URL(key.url);
+      if (!url.pathname.startsWith(prefix)) continue;
+      if (await cache.delete(key)) removed = true;
+    }
     forgetCachedTrackMeta(trackId);
     return removed;
   } catch {
@@ -172,11 +191,16 @@ export async function deleteAudioCacheEntry(trackId: string): Promise<boolean> {
   }
 }
 
-/** True when this device already holds the song's full audio. */
+/** True when this device already holds the song's full audio (any quality). */
 export async function hasCachedAudio(trackId: string): Promise<boolean> {
   if (typeof caches === "undefined" || !trackId) return false;
   try {
-    return Boolean(await caches.match(`/__audio__/${encodeURIComponent(trackId)}`));
+    const cache = await caches.open(AUDIO_CACHE);
+    const prefix = `${AUDIO_KEY_PREFIX}${encodeURIComponent(trackId)}`;
+    for (const key of await cache.keys()) {
+      if (new URL(key.url).pathname.startsWith(prefix)) return true;
+    }
+    return false;
   } catch {
     return false;
   }

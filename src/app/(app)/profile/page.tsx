@@ -13,6 +13,7 @@ import {
   Heart,
   ListMusic,
   LogOut,
+  Music4,
   Pencil,
   Play,
   Search,
@@ -32,6 +33,7 @@ import {
   listAudioCacheEntries,
   type AudioCacheEntry,
 } from "@/lib/client/audioCache";
+import { QUALITY_OPTIONS, setAudioQuality, useAudioQuality } from "@/lib/client/quality";
 import { useSession } from "@/lib/store/session";
 import { useUi } from "@/lib/store/ui";
 import { usePlayerStore, forgetResolvedTrack } from "@/lib/store/player";
@@ -60,6 +62,7 @@ export default function ProfilePage() {
   const [tab, setTab] = useState<Tab>("general");
   const [storage, setStorage] = useState({ songs: 0, bytes: 0 });
   const [clearing, setClearing] = useState(false);
+  const quality = useAudioQuality();
   const [cacheEntries, setCacheEntries] = useState<AudioCacheEntry[]>([]);
   const [cacheQuery, setCacheQuery] = useState("");
   const [deletingEntry, setDeletingEntry] = useState<string | null>(null);
@@ -245,6 +248,51 @@ export default function ProfilePage() {
 
       {tab === "general" && (
         <div className="flex flex-col gap-6">
+          {/* Audio quality — bitrate for every song played from now on */}
+          <section className="rounded-card bg-card p-4">
+            <div className="flex items-center gap-3">
+              <span className="grid size-10 shrink-0 place-items-center rounded-full bg-electric/15 text-cyan">
+                <Music4 className="size-5" />
+              </span>
+              <div>
+                <h2 className="text-sm font-bold text-ink">Audio quality</h2>
+                <p className="text-xs text-muted">Applies from the next song you play.</p>
+              </div>
+            </div>
+            <div className="mt-3 grid grid-cols-3 gap-2">
+              {QUALITY_OPTIONS.map((opt) => {
+                const active = quality === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => {
+                      setAudioQuality(opt.value);
+                      ui.showToast(
+                        opt.value === quality
+                          ? `Quality already ${opt.label.toLowerCase()}`
+                          : `Quality set to ${opt.label} (${opt.value} kbps) — from the next song`,
+                        "success",
+                      );
+                    }}
+                    aria-pressed={active}
+                    className={`flex flex-col items-center gap-0.5 rounded-xl border px-2 py-2.5 text-center transition ${
+                      active
+                        ? "border-electric bg-electric/12 text-cyan"
+                        : "border-hairline text-muted hover:bg-white/6 hover:text-ink"
+                    }`}
+                  >
+                    <span className="text-xs font-extrabold">{opt.label}</span>
+                    <span className="text-[10px] leading-tight">{opt.value} kbps</span>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="mt-2 text-[11px] text-faint">
+              {QUALITY_OPTIONS.find((o) => o.value === quality)?.hint} · Lower quality uses less data and starts faster on slow networks.
+            </p>
+          </section>
+
           {/* Device storage — cache lives on THIS device only */}
           <section className="rounded-card bg-card p-4">
             <div className="flex items-center justify-between gap-3">

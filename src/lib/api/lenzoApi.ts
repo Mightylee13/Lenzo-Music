@@ -344,10 +344,14 @@ export interface ResolvedViaLenzo {
  * Probes the first bytes to confirm real audio before returning the URL.
  * Throws on failure so hedgedResolve falls through to the engine/backup.
  */
-export async function resolveViaLenzo(track: Track): Promise<ResolvedViaLenzo> {
+export async function resolveViaLenzo(track: Track, quality = "256"): Promise<ResolvedViaLenzo> {
   const sp = spotifyUrlForTrack(track);
   if (!sp) throw new Error("lenzo: no spotify url for track");
-  const streamUrl = `${LENZO_API_BASE}/api/spotify/stream?url=${encodeURIComponent(sp)}`;
+  // quality: lenzo serves the same track at 320/256/96/64 kbps (each
+  // cached separately on their side) — the app's quality preference
+  // picks the bitrate (default 256, set in the profile).
+  const q = quality === "320" || quality === "96" || quality === "64" ? quality : "256";
+  const streamUrl = `${LENZO_API_BASE}/api/spotify/stream?url=${encodeURIComponent(sp)}&quality=${q}`;
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT_MS);

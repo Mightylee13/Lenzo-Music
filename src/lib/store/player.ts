@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { RepeatMode, ResolvedAudio, Track } from "@/types";
 import { useUi } from "@/lib/store/ui";
 import { rememberCachedTrackMeta } from "@/lib/client/audioCache";
+import { AUDIO_QUALITIES, getAudioQuality } from "@/lib/client/quality";
 
 /* ============================================================
    PLAYER STORE
@@ -84,6 +85,11 @@ function cacheResolved(trackId: string, audio: ResolvedAudio): void {
 
 /** Seconds before track end at which the next track starts loading. */
 const PRELOAD_AHEAD_SEC = 75;
+
+/** Resolve-memo key: per track AND per quality (the bitrate is part of the answer). */
+function memoKey(track: Track): string {
+  return `${track.id}:q${getAudioQuality()}`;
+}
 let preloadEl: HTMLAudioElement | null = null;
 let preloadKey: string | null = null;
 
@@ -167,13 +173,21 @@ function stableStreamSearch(track: Track): string {
   if (track.url) params.set("u", track.url);
   if (track.title) params.set("t", track.title);
   if (track.artist) params.set("a", track.artist);
+  // The service worker keys the device cache per quality — keep every
+  // generated URL tagged with the CURRENT preference so replays hit.
+  params.set("q", getAudioQuality());
   return params.toString();
 }
 
 async function offlineStreamSource(track: Track): Promise<string | null> {
   try {
     if (typeof caches === "undefined") return null;
-    const hit = await caches.match(`/__audio__/${encodeURIComponent(track.id)}`);
+    const id = encodeURIComponent(track.id);
+    // The exact quality first; a copy stored by an older version (bare
+    // key) or another preference still plays.
+    const hit =
+      (await caches.match(`/__audio__/${id}__q${getAudioQuality()}`)) ??
+      (await caches.match(`/__audio__/${id}`));
     return hit ? `/api/music/stream?${stableStreamSearch(track)}` : null;
   } catch {
     return null;
@@ -245,10 +259,11 @@ export async function resolveAudio(
   force = false,
   opts: { prefetch?: boolean } = {},
 ): Promise<ResolvedAudio> {
-  const cached = resolvedCache.get(track.id);
+  const key = memoKey(track);
+  const cached = resolvedCache.get(key);
   if (cached && !force) return cached;
 
-  const pending = inflight.get(track.id);
+  const pending = inflight.get(key);
   // A click landing on a track whose resolution is already under way
   // (prefetch) must reuse that promise, never start a second conversion.
   if (pending && !force) return pending;
@@ -264,7 +279,7 @@ export async function resolveAudio(
   const promise = fetch("/api/music/resolve", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ track, force }),
+    body: JSON.stringify({ track, force, quality: getAudioQuality() }),
     signal: controller.signal,
   })
     .then(async (res) => {
@@ -273,27 +288,29 @@ export async function resolveAudio(
         throw new Error(body?.error ?? `Audio resolution failed (${res.status})`);
       }
       const data = (await res.json()) as { audio: ResolvedAudio };
-      cacheResolved(track.id, data.audio);
+      cacheResolved(key, data.audio);
       return data.audio;
     })
     .finally(() => {
-      inflight.delete(track.id);
+      inflight.delete(key);
       prefetchControllers.forEach((id, ctrl) => {
         if (ctrl === controller) prefetchControllers.delete(ctrl);
       });
     });
-  inflight.set(track.id, promise);
+  inflight.set(key, promise);
   return promise;
 }
 
-/** Drop a track's client resolve memo so the next start re-resolves fresh. */
+/** Drop a track's client resolve memo (EVERY quality) so the next start re-resolves fresh. */
 export function forgetResolvedTrack(trackId: string): void {
   if (!trackId) return;
-  resolvedCache.delete(trackId);
-  const pending = inflight.get(trackId);
-  if (pending) {
-    void pending.catch(() => undefined);
-    inflight.delete(trackId);
+  for (const key of [trackId, ...AUDIO_QUALITIES.map((q) => `${trackId}:q${q}`)]) {
+    resolvedCache.delete(key);
+    const pending = inflight.get(key);
+    if (pending) {
+      void pending.catch(() => undefined);
+      inflight.delete(key);
+    }
   }
 }
 
@@ -369,6 +386,7 @@ function audioSourceFor(resolved: ResolvedAudio, track: Track): string {
     // can be re-resolved server-side with no client JS (iOS PWA resume).
     const tagged = new URL(url, "http://local");
     tagged.searchParams.set("tid", track.id);
+    tagged.searchParams.set("q", getAudioQuality());
     if (track.url) tagged.searchParams.set("u", track.url);
     if (track.title) tagged.searchParams.set("t", track.title);
     if (track.artist) tagged.searchParams.set("a", track.artist);
@@ -506,8 +524,9 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
         artwork: track.artwork,
         duration: track.duration,
         provider: "ytmp3",
+        quality: `${getAudioQuality()} kbps`,
       } as ResolvedAudio;
-      cacheResolved(track.id, resolved);
+      cacheResolved(memoKey(track), resolved);
     } else {
       // A track marked unplayable re-resolves with force: the device and
       // server caches would otherwise keep serving the same dead/wrong

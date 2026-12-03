@@ -1030,13 +1030,16 @@ async function resolveViaEngine(track: Track, force = false): Promise<ResolvedAu
  * Throws a real error when nothing can serve the track; the UI surfaces
  * it honestly instead of faking playback.
  */
-export async function resolveTrack(track: Track, force = false): Promise<ResolvedAudio> {
+export async function resolveTrack(track: Track, force = false, quality = "256"): Promise<ResolvedAudio> {
   // Registry for the stream route: lets /api/music/stream re-resolve by
   // track id when a signed url expires without any client JS (iOS PWA
   // control-center resume; see server/trackRegistry.ts).
   rememberTrack(track);
   const identity = track.id || `${track.artist}-${track.title}`;
-  const key = `resolve:${identity}`;
+  // The quality preference is part of the answer — a 256 resolve and a 96
+  // resolve of the same song are different cache entries.
+  const q = quality === "320" || quality === "96" || quality === "64" ? quality : "256";
+  const key = `resolve:${identity}:q${q}`;
   if (force) invalidate(key);
 
   return cached<ResolvedAudio>(key, RESOLVE_TTL, async () => {
@@ -1065,8 +1068,8 @@ export async function resolveTrack(track: Track, force = false): Promise<Resolve
     const isSpotifyRow = provider === "spotify-v2" || track.source === "spotify" || /^tr_sp_/.test(track.id);
     if (isSpotifyRow) {
       attempts.push({ label: "lenzo", run: async () => {
-        const r = await resolveViaLenzo(track);
-        return { audioUrl: r.audioUrl, duration: r.duration, quality: r.quality, provider: r.provider };
+        const r = await resolveViaLenzo(track, q);
+        return { audioUrl: r.audioUrl, duration: r.duration, quality: `${q} kbps`, provider: r.provider };
       } });
     }
     if (track.title) {

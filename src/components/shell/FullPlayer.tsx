@@ -95,7 +95,17 @@ function Expanded({
   const artworkSrc = resolved?.artwork ?? current.artwork;
 
   return (
-    <div className="fixed inset-0 z-[80] flex flex-col overflow-hidden bg-bg md:rounded-none">
+    <div
+      className="fixed inset-0 z-[80] flex flex-col overflow-hidden bg-bg md:rounded-none"
+      onClickCapture={(e) => {
+        // Any link tap leaves this overlay — collapse it FIRST, or it
+        // keeps covering the route that just navigated underneath (this
+        // is why the artist page only appeared after going back).
+        if ((e.target as HTMLElement).closest("a")) {
+          usePlayerStore.getState().setExpanded(false);
+        }
+      }}
+    >
       {/* Blurred artwork backdrop */}
       <div className="pointer-events-none absolute inset-0 -z-10">
         <img src={artworkSrc} alt="" aria-hidden className="size-full scale-150 object-cover opacity-25 blur-3xl saturate-150" />

@@ -15,16 +15,20 @@ export const maxDuration = 60;
  */
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => null)) as
-    | { track?: Track; force?: boolean }
+    | { track?: Track; force?: boolean; quality?: string }
     | null;
 
   if (!body?.track?.id) {
     return NextResponse.json({ error: "A track id is required" }, { status: 400 });
   }
 
+  // Audio bitrate preference from the profile (320/256/96 kbps). Anything
+  // unrecognized falls back to the 256 default on the server side too.
+  const quality = body.quality === "320" || body.quality === "96" || body.quality === "64" ? body.quality : "256";
+
   try {
     if (body.force) clearMusicCache();
-    const audio = await resolveTrack(body.track, body.force);
+    const audio = await resolveTrack(body.track, body.force, quality);
     return NextResponse.json({ audio });
   } catch (err) {
     return NextResponse.json(
