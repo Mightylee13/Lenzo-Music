@@ -15,16 +15,26 @@ import {
   LogOut,
   Pencil,
   Play,
+  Search,
   ShieldCheck,
   Trash2,
   UserRound,
+  X,
 } from "lucide-react";
 import Artwork from "@/components/ui/Artwork";
 import { useApi } from "@/lib/client/hooks";
-import { clearAudioCache, formatBytes, getAudioCacheStats, hasCachedAudio } from "@/lib/client/audioCache";
+import {
+  clearAudioCache,
+  deleteAudioCacheEntry,
+  formatBytes,
+  getAudioCacheStats,
+  hasCachedAudio,
+  listAudioCacheEntries,
+  type AudioCacheEntry,
+} from "@/lib/client/audioCache";
 import { useSession } from "@/lib/store/session";
 import { useUi } from "@/lib/store/ui";
-import { usePlayerStore } from "@/lib/store/player";
+import { usePlayerStore, forgetResolvedTrack } from "@/lib/store/player";
 import type { Playlist, Track } from "@/types";
 
 const MAX_AVATAR_BYTES = 300_000;
@@ -50,6 +60,9 @@ export default function ProfilePage() {
   const [tab, setTab] = useState<Tab>("general");
   const [storage, setStorage] = useState({ songs: 0, bytes: 0 });
   const [clearing, setClearing] = useState(false);
+  const [cacheEntries, setCacheEntries] = useState<AudioCacheEntry[]>([]);
+  const [cacheQuery, setCacheQuery] = useState("");
+  const [deletingEntry, setDeletingEntry] = useState<string | null>(null);
 
   useEffect(() => {
     if (!session.ready) return;
@@ -62,6 +75,7 @@ export default function ProfilePage() {
 
   const refreshStorage = useCallback(() => {
     void getAudioCacheStats().then(setStorage);
+    void listAudioCacheEntries().then(setCacheEntries);
   }, []);
 
   useEffect(refreshStorage, [refreshStorage]);
@@ -266,6 +280,90 @@ export default function ProfilePage() {
                 <Trash2 className="size-3.5" /> {clearing ? "Clearing…" : "Clear cache"}
               </button>
             </div>
+
+            {/* Per-song cache manager — remove one wrong/stale song */}
+            {storage.songs > 0 && (
+              <div className="mt-4 border-t border-hairline pt-3">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint" />
+                  <input
+                    value={cacheQuery}
+                    onChange={(e) => setCacheQuery(e.target.value)}
+                    placeholder="Search cached songs…"
+                    className="w-full rounded-xl border border-hairline bg-bg py-2 pl-9 pr-8 text-xs text-ink outline-none placeholder:text-faint focus:border-electric"
+                  />
+                  {cacheQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setCacheQuery("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-faint hover:text-ink"
+                      aria-label="Clear search"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  )}
+                </div>
+                {(() => {
+                  const q = cacheQuery.trim().toLowerCase();
+                  const filtered = q
+                    ? cacheEntries.filter((e) =>
+                        `${e.title ?? ""} ${e.artist ?? ""} ${e.trackId}`.toLowerCase().includes(q),
+                      )
+                    : cacheEntries;
+                  const shown = filtered.slice(0, 60);
+                  return (
+                    <>
+                      <ul className="mt-2 flex max-h-72 flex-col divide-y divide-hairline overflow-y-auto">
+                        {shown.map((e) => (
+                          <li key={e.trackId} className="flex items-center gap-3 py-2">
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-semibold text-ink">
+                                {e.title || "Saved song"}
+                              </p>
+                              <p className="truncate text-[11px] text-muted">
+                                {e.artist || e.trackId.slice(0, 18)} · {formatBytes(e.bytes)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={deletingEntry === e.trackId}
+                              onClick={async () => {
+                                setDeletingEntry(e.trackId);
+                                try {
+                                  const removed = await deleteAudioCacheEntry(e.trackId);
+                                  forgetResolvedTrack(e.trackId);
+                                  ui.showToast(
+                                    removed
+                                      ? `Removed "${e.title || e.trackId.slice(0, 18)}" from this device`
+                                      : "Already removed",
+                                    "success",
+                                  );
+                                } catch {
+                                  ui.showToast("Could not remove that song", "error");
+                                } finally {
+                                  setDeletingEntry(null);
+                                  refreshStorage();
+                                }
+                              }}
+                              className="flex shrink-0 items-center gap-1 rounded-pill border border-danger/40 px-2.5 py-1.5 text-[11px] font-bold text-danger transition hover:bg-danger/10 disabled:opacity-40"
+                              title="Remove this song from the device cache"
+                            >
+                              <Trash2 className="size-3" /> {deletingEntry === e.trackId ? "…" : "Remove"}
+                            </button>
+                          </li>
+                        ))}
+                        {shown.length === 0 && (
+                          <li className="py-3 text-center text-[11px] text-faint">No cached songs match that search.</li>
+                        )}
+                      </ul>
+                      {filtered.length > shown.length && (
+                        <p className="mt-1.5 text-[11px] text-faint">Showing {shown.length} of {filtered.length} songs — search to narrow it down.</p>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            )}
           </section>
 
           {/* Jump back in */}

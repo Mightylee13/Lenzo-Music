@@ -4,6 +4,7 @@ import { ApiError, callUpstream } from "@/lib/api/client";
 import { backupResolve, backupSearchTracks } from "@/lib/api/backup";
 import { decorateWithItunesReleases } from "@/lib/api/itunes";
 import { deezerSearchTitles } from "@/lib/api/deezer";
+import { lenzoSearch, resolveViaLenzo } from "@/lib/api/lenzoApi";
 import {
   albumsFromTracks,
   isSoundCloudSet,
@@ -323,14 +324,35 @@ export async function searchTracks(query: string, source: SearchSource): Promise
 }
 
 /**
- * Spotify-source search. Only ENGINE answers are cached: a mirror or backup
- * answer captured during an engine blip must never outlive the blip in the
+ * Spotify-source search. LENZO API answers first (direct Spotify web-player
+ * scrapers, Spotify-native ids, albums + artists sections); the ENGINE is the
+ * fallback. Only LENZO and ENGINE answers are cached: a mirror or backup
+ * answer captured during an outage must never outlive the blip in the
  * Next Data Cache (it survives redeploys and would poison the query for the
  * whole TTL). The engine result lives under its own key — `search:spotify-engine:`
  * — which is deliberately DIFFERENT from the key any enclosing producer may
  * hold, so this can never await its own in-flight promise.
  */
 async function searchSpotify(q: string): Promise<SearchResults> {
+  // 1) Lenzo API — primary. Rejections are never cached, so an outage is
+  //    retried on the next request instead of going stale.
+  const viaLenzo = await cached(
+    `search:lenzo:${q.toLowerCase()}`,
+    SEARCH_TTL,
+    async () => {
+      const r = await lenzoSearch(q);
+      if (!r.tracks.length) throw new Error("lenzo search empty");
+      return r;
+    },
+  ).catch(() => null);
+  if (viaLenzo) {
+    for (const t of viaLenzo.tracks) noteSuggestion(t.title);
+    for (const a of viaLenzo.albums) noteSuggestion(a.title);
+    for (const a of viaLenzo.artists) noteSuggestion(a.name);
+    return viaLenzo;
+  }
+
+  // 2) Engine — fallback.
   const viaEngine = await cached(
     `search:spotify-engine:${q.toLowerCase()}`,
     SEARCH_TTL,
@@ -985,21 +1007,31 @@ export async function resolveTrack(track: Track, force = false): Promise<Resolve
       );
     }
 
-    // 0. THE ENGINE, as the sole runner. When Google bot-blocks this IP
-    // the direct googlevideo path dies, but engineYtAudio falls back to
-    // trusted public instance proxies (engine-validated video id, THEIR
-    // IP) — so the engine attempt stays alive even on datacenter hosts.
+    // 0. THE RACE ORDER. Lenzo API leads for Spotify-source rows (direct
+    // web-player scrapers + converter chain with Range support — no YouTube
+    // matching); the engine joins as hedge (head start 1) and stays first
+    // for everything else. When Google bot-blocks this IP the direct
+    // googlevideo path dies, but engineYtAudio falls back to trusted
+    // public instance proxies (engine-validated video id, THEIR IP) — so
+    // the engine attempt stays alive even on datacenter hosts.
+    const sourceUrl = track.url && isAllowedProviderUrl(track.url) ? track.url : undefined;
+    const provider = sourceUrl ? providerFor(sourceUrl) : null;
+
     const attempts: Array<{ label: string; run: () => Promise<ResolvedAudio> }> = [];
+    const isSpotifyRow = provider === "spotify-v2" || track.source === "spotify" || /^tr_sp_/.test(track.id);
+    if (isSpotifyRow) {
+      attempts.push({ label: "lenzo", run: async () => {
+        const r = await resolveViaLenzo(track);
+        return { audioUrl: r.audioUrl, duration: r.duration, quality: r.quality, provider: r.provider };
+      } });
+    }
     if (track.title) {
       // The engine runs in the same hedge race as the mirrors (head start
-      // 0) instead of owning a solo 6s window: when it is healthy it still
+      // 0 instead of a solo 6s window): when it is healthy it still
       // answers first (~1-2s judge), and when it is bot-blocked its fast
       // "no audio" verdict no longer delays the mirror attempts.
       attempts.push({ label: "engine", run: () => resolveViaEngine(track, force) });
     }
-
-    const sourceUrl = track.url && isAllowedProviderUrl(track.url) ? track.url : undefined;
-    const provider = sourceUrl ? providerFor(sourceUrl) : null;
 
     if (provider === "soundcloud") {
       // Direct SoundCloud conversion first (~2-5s when its CDN serves),

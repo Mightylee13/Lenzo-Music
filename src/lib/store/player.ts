@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type { RepeatMode, ResolvedAudio, Track } from "@/types";
 import { useUi } from "@/lib/store/ui";
+import { rememberCachedTrackMeta } from "@/lib/client/audioCache";
 
 /* ============================================================
    PLAYER STORE
@@ -285,6 +286,17 @@ export async function resolveAudio(
   return promise;
 }
 
+/** Drop a track's client resolve memo so the next start re-resolves fresh. */
+export function forgetResolvedTrack(trackId: string): void {
+  if (!trackId) return;
+  resolvedCache.delete(trackId);
+  const pending = inflight.get(trackId);
+  if (pending) {
+    void pending.catch(() => undefined);
+    inflight.delete(trackId);
+  }
+}
+
 /** Abortable wires of currently running background prefetches (by track id). */
 const prefetchControllers = new Map<AbortController, string>();
 
@@ -497,7 +509,11 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
       } as ResolvedAudio;
       cacheResolved(track.id, resolved);
     } else {
-      resolved = await resolveAudio(track);
+      // A track marked unplayable re-resolves with force: the device and
+      // server caches would otherwise keep serving the same dead/wrong
+      // answer on every retap.
+      const wasUnplayable = Boolean(store.unplayable[track.id]);
+      resolved = await resolveAudio(track, wasUnplayable);
     }
     if (token !== resolveToken) return; // user skipped ahead while resolving
 
@@ -505,6 +521,9 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
     if (resolved.duration) usePlayerStore.setState({ duration: resolved.duration });
 
     loadSource(audioSourceFor(resolved, track), true);
+    // Name this track in the device-cache index so the profile cache
+    // manager can show "Title — Artist" instead of a raw id.
+    rememberCachedTrackMeta(track);
     // Restoring a pause position (control-center resume after the URL
     // expired): jump back once the new source can seek.
     if (resumeAt > 0 && audio) {
@@ -575,6 +594,7 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
         isPlaying: true,
       });
       loadSource(audioSourceFor(cachedResolved, track), true);
+      rememberCachedTrackMeta(track);
       updateMediaSession(track, cachedResolved);
       return;
     }

@@ -127,7 +127,7 @@ export type SearchSource = "soundcloud" | "spotify" | "youtube";
 
 /* ---------- Resolved, playable audio ---------- */
 
-export type ResolvableSource = "soundcloud" | "spotify" | "spotify-v2" | "ytmp3" | "applemusic";
+export type ResolvableSource = "soundcloud" | "spotify" | "spotify-v2" | "ytmp3" | "applemusic" | "lenzo";
 
 export interface ResolvedAudio {
   audioUrl: string;

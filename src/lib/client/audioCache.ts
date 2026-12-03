@@ -50,9 +50,125 @@ export async function clearAudioCache(): Promise<number> {
       if (!new URL(key.url).pathname.startsWith(AUDIO_KEY_PREFIX)) continue;
       if (await cache.delete(key)) removed++;
     }
+    forgetAllCachedTrackMeta();
     return removed;
   } catch {
     return 0;
+  }
+}
+
+/* ============================================================
+   PER-SONG CACHE MANAGEMENT
+   A wrong resolve used to stick: retapping played the same
+   cached audio. These helpers list individual entries, delete
+   one song, and remember human names (title/artist) for each
+   cached track id in localStorage.
+   ============================================================ */
+
+interface CachedTrackMeta {
+  title?: string;
+  artist?: string;
+}
+
+const META_STORAGE_KEY = "lenzo-cache-meta";
+
+function readCacheMeta(): Record<string, CachedTrackMeta> {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(META_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, CachedTrackMeta>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCacheMeta(meta: Record<string, CachedTrackMeta>): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(META_STORAGE_KEY, JSON.stringify(meta));
+  } catch {
+    // quota or private mode — names are a nicety, not load-bearing
+  }
+}
+
+/** Remember the display name for a track that was stored on this device. */
+export function rememberCachedTrackMeta(track: { id: string; title: string; artist: string }): void {
+  if (!track?.id) return;
+  const meta = readCacheMeta();
+  meta[track.id] = { title: track.title, artist: track.artist };
+  writeCacheMeta(meta);
+}
+
+/** Drop the display name for one track. */
+export function forgetCachedTrackMeta(trackId: string): void {
+  if (!trackId) return;
+  const meta = readCacheMeta();
+  if (!(trackId in meta)) return;
+  delete meta[trackId];
+  writeCacheMeta(meta);
+}
+
+/** Drop every display name (used by Clear all). */
+export function forgetAllCachedTrackMeta(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.removeItem(META_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export interface AudioCacheEntry {
+  trackId: string;
+  bytes: number;
+  title?: string;
+  artist?: string;
+}
+
+/** Every song stored on THIS device, with per-song sizes and names. */
+export async function listAudioCacheEntries(): Promise<AudioCacheEntry[]> {
+  if (typeof caches === "undefined") return [];
+  try {
+    const cache = await caches.open(AUDIO_CACHE);
+    const keys = await cache.keys();
+    const meta = readCacheMeta();
+    const entries: AudioCacheEntry[] = [];
+    for (const key of keys) {
+      const url = new URL(key.url);
+      if (!url.pathname.startsWith(AUDIO_KEY_PREFIX)) continue;
+      const trackId = decodeURIComponent(url.pathname.slice(AUDIO_KEY_PREFIX.length));
+      let bytes = 0;
+      const res = await cache.match(key);
+      if (res) {
+        const len = Number(res.headers.get("content-length") ?? "");
+        if (Number.isFinite(len) && len > 0) bytes = len;
+        else bytes = (await res.blob()).size;
+      }
+      const m = meta[trackId];
+      entries.push({ trackId, bytes, title: m?.title, artist: m?.artist });
+    }
+    entries.sort((a, b) => {
+      const an = a.title || a.trackId;
+      const bn = b.title || b.trackId;
+      return an.localeCompare(bn);
+    });
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+/** Delete ONE song from this device. Returns true when an entry was removed. */
+export async function deleteAudioCacheEntry(trackId: string): Promise<boolean> {
+  if (typeof caches === "undefined" || !trackId) return false;
+  try {
+    const removed = await caches.delete(`/__audio__/${encodeURIComponent(trackId)}`);
+    forgetCachedTrackMeta(trackId);
+    return removed;
+  } catch {
+    return false;
   }
 }
 
