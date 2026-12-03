@@ -84,7 +84,7 @@ function cacheResolved(trackId: string, audio: ResolvedAudio): void {
 }
 
 /** Seconds before track end at which the next track starts loading. */
-const PRELOAD_AHEAD_SEC = 75;
+const PRELOAD_AHEAD_SEC = 45;
 
 /** Resolve-memo key: per track AND per quality (the bitrate is part of the answer). */
 function memoKey(track: Track): string {
@@ -735,6 +735,15 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     });
 
     el.addEventListener("ended", () => {
+      // The song finished — good moment to file its full audio into the
+      // device cache (replays then start instantly and work offline).
+      // Deferred so the next track's stream gets the bandwidth first.
+      const finished = usePlayerStore.getState().current;
+      if (finished) {
+        setTimeout(() => {
+          void cacheTrackAudio(finished);
+        }, 15000);
+      }
       const { repeat, shuffle, queue, index } = usePlayerStore.getState();
       if (repeat === "one") {
         el.currentTime = 0;
