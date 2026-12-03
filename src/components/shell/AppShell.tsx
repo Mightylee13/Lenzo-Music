@@ -50,8 +50,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           <main ref={mainRef} className="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
             {/* Top padding includes the iPhone status-bar (clock) area in
                 standalone PWA mode — otherwise controls hide under it.
-                Keyed by route so the fade-in replays on every navigation. */}
-            <div key={pathname} className="animate-fade-in mx-auto w-full max-w-[1400px] px-4 pb-40 pt-[calc(1rem+env(safe-area-inset-top))] md:px-6 md:pb-8 md:pt-6">{children}</div>
+                Keyed by route so the slide-up replays on every navigation. */}
+            <div key={pathname} className="animate-slide-up mx-auto w-full max-w-[1400px] px-4 pb-40 pt-[calc(1rem+env(safe-area-inset-top))] md:px-6 md:pb-8 md:pt-6">{children}</div>
           </main>
 
           {/* Desktop right-panel toggle floats at the panel edge */}

@@ -9,7 +9,6 @@ import {
   ListEnd,
   ListStart,
   ListPlus,
-  Music2,
   Radio,
   Share2,
   User,
@@ -24,7 +23,7 @@ import type { Playlist, Track } from "@/types";
 /* ============================================================
    TRACK SHEET — universal "..." actions menu for a track.
    Handles like, queue (next/end), playlist picker, download,
-   follow artist, share and provider links.
+   follow artist and share. No external provider links.
    ============================================================ */
 
 interface TrackSheetProps {
@@ -157,24 +156,12 @@ export default function TrackSheet({ track, context, onClose, inPlaylistId, onPl
               }
             />
           )}
-          {track.url && (
-            <a
-              href={track.url}
-              target="_blank"
-              rel="noreferrer"
-              className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors hover:bg-white/6"
-            >
-              <span className="grid size-8 shrink-0 place-items-center rounded-full bg-white/6">
-                <Music2 className="size-4" />
-              </span>
-              <span className="text-sm font-semibold">Open on {track.source === "youtube" ? "YouTube" : track.source === "spotify" ? "Spotify" : "SoundCloud"}</span>
-            </a>
-          )}
           <SheetItem
             icon={<Share2 className="size-4" />}
             label="Share"
             onClick={async () => {
-              const shareUrl = track.url ?? `${window.location.origin}/search?q=${encodeURIComponent(track.title)}`;
+              // Share the in-app link, never the external provider url.
+              const shareUrl = `${window.location.origin}/search?q=${encodeURIComponent(track.title)}`;
               try {
                 if (navigator.share) {
                   await navigator.share({ title: track.title, text: `${track.artist} · ${track.title}`, url: shareUrl });

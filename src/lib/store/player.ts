@@ -87,17 +87,30 @@ function cacheResolved(trackId: string, audio: ResolvedAudio): void {
 const PRELOAD_AHEAD_SEC = 45;
 
 /**
- * A stream that dies mid-song (proxy function killed, upstream expired)
- * usually never fires `error` — the element just sits in `waiting` forever,
- * which is also why control-center play can seem dead: play() resolves
- * into silence. The watchdog re-kicks the SAME stream url after 9 s of
- * silence; the stream route re-resolves dead upstreams server-side, so
- * playback resumes at the same position instead of the song sitting dead.
+ * A stream that dies mid-song (proxy function killed, upstream expired,
+ * a new service worker claiming the page) usually never fires `error` —
+ * the element just sits in `waiting` or is paused by the system while the
+ * UI still says "playing". Recovery ladder, all at the same position:
+ *   1. NUDGE (pause → play) after 9 s of silence — the user-verified
+ *      toggle; the browser re-issues its range requests, buffer kept.
+ *   2. RE-KICK (reload the same stream url + seek) 6 s after the nudge if
+ *      there is still no data — the stream route re-resolves dead
+ *      upstreams server-side.
+ *   3. The existing `error` listener's full re-resolve as the last step.
+ * A pause the USER did not order (element paused by the system, no recent
+ * user pause) auto-resumes once, briefly — the same thing iOS users fix
+ * by tapping pause, then play.
  */
 const STALL_WATCHDOG_MS = 9000;
+const KICK_FALLBACK_MS = 6000;
 const MAX_STREAM_KICKS = 2;
+const MAX_AUTO_RESUMES = 3;
 let stallTimer: ReturnType<typeof setTimeout> | null = null;
+let kickTimer: ReturnType<typeof setTimeout> | null = null;
 let streamKicks = 0;
+let autoResumes = 0;
+/** Date.now() of the last USER-ordered pause (store pause action). */
+let userPauseAt = 0;
 
 function disarmStallWatchdog(): void {
   if (stallTimer) {
@@ -106,15 +119,51 @@ function disarmStallWatchdog(): void {
   }
 }
 
+function cancelKickFallback(): void {
+  if (kickTimer) {
+    clearTimeout(kickTimer);
+    kickTimer = null;
+  }
+}
+
+/** The pause/play toggle — keeps buffer and position, re-issues requests. */
+function nudgeStream(el: HTMLAudioElement): void {
+  try {
+    el.pause();
+  } catch {
+    /* already detached */
+  }
+  void el.play().catch(() => undefined);
+}
+
 function armStallWatchdog(el: HTMLAudioElement): void {
   disarmStallWatchdog();
   stallTimer = setTimeout(() => {
     stallTimer = null;
     const s = usePlayerStore.getState();
-    if (!s.isPlaying || el.paused || el.ended || s.seeking) return;
+    if (s.seeking) return;
+    if (Date.now() - userPauseAt < 2000) return; // user just paused — leave it
+    if (el.paused) {
+      // System paused the element under us — the play button's own rescue.
+      if (autoResumes < MAX_AUTO_RESUMES) {
+        autoResumes++;
+        void el.play().catch(() => undefined);
+      }
+      return;
+    }
     if (streamKicks >= MAX_STREAM_KICKS) return;
     streamKicks++;
-    kickStream(el, el.currentTime || 0, true);
+    nudgeStream(el);
+    cancelKickFallback();
+    kickTimer = setTimeout(() => {
+      kickTimer = null;
+      if (!usePlayerStore.getState().isPlaying) return; // user acted
+      if (el.paused) {
+        void el.play().catch(() => undefined);
+        return;
+      }
+      if (el.readyState < 3) kickStream(el, el.currentTime || 0, true);
+    }, KICK_FALLBACK_MS);
   }, STALL_WATCHDOG_MS);
 }
 
@@ -486,6 +535,7 @@ function installMediaSessionHandlers() {
     ["play", () => {
       if (!audio) return;
       const el = audio;
+      userPauseAt = 0;
       if (!el.currentSrc || el.readyState >= 3) {
         // Healthy element (or mid source-swap): a plain resume is instant.
         void el.play().catch(() => {
@@ -495,14 +545,15 @@ function installMediaSessionHandlers() {
       }
       // The element is stalled or empty — most often the stream died while
       // the page was backgrounded. A plain play() here RESOLVES into
-      // silence, so the control-center button looks dead. Re-kick the same
-      // stream url: the route re-resolves dead upstreams server-side, so
-      // no client resolve round-trip is needed (iOS only keeps a woken
-      // page alive for a few seconds).
-      kickStream(el, el.currentTime || 0, true);
-      // If the re-kick produces nothing either, fall back to a full
+      // silence, so the control-center button looks dead. The pause/play
+      // toggle re-issues the element's requests and usually restores sound
+      // at the same position; the stall watchdog takes over from there.
+      nudgeStream(el);
+      // If the nudge produces nothing either, fall back to a full
       // re-resolve once the page has had time to run it.
-      setTimeout(() => {
+      cancelKickFallback();
+      kickTimer = setTimeout(() => {
+        kickTimer = null;
         const a = audio;
         if (!a || (!a.paused && a.readyState >= 2)) return;
         const s = usePlayerStore.getState();
@@ -550,9 +601,11 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
   const token = ++resolveToken;
   const store = usePlayerStore.getState();
   dropPreload();
-  // A fresh track gets a fresh kick budget (each track may need up to two
-  // stream re-kicks before we surface an error).
+  // A fresh track gets a fresh recovery budget (each track may need up to
+  // two stream re-kicks and three system-pause auto-resumes).
   streamKicks = 0;
+  autoResumes = 0;
+  userPauseAt = 0;
   // The user's pick has top priority on the converter wire — kill any
   // background prefetch so it can't queue ahead of this resolution.
   abortPrefetches();
@@ -757,6 +810,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     el.addEventListener("stalled", () => armStallWatchdog(el));
     el.addEventListener("playing", () => {
       disarmStallWatchdog();
+      cancelKickFallback();
       failureStreak = 0;
       const id = usePlayerStore.getState().current?.id;
       if (id) markPlayable(id);
@@ -768,6 +822,20 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         set({ isPlaying: false, status: "paused" });
         setMediaPlaybackState("paused");
       }
+      cancelKickFallback();
+      // A pause nobody ordered (no recent user pause, no seek, not ended)
+      // is the system suspending the stream — the thing users "fix" by
+      // tapping pause then play. Auto-resume once, briefly. Bounded so a
+      // stubborn system pause never becomes a play/pause fight.
+      if (el.ended || usePlayerStore.getState().seeking) return;
+      if (Date.now() - userPauseAt < 1200) return;
+      if (autoResumes >= MAX_AUTO_RESUMES) return;
+      autoResumes++;
+      setTimeout(() => {
+        if (usePlayerStore.getState().seeking) return;
+        if (Date.now() - userPauseAt < 1200) return; // user paused meanwhile
+        if (el.paused && !el.ended) void el.play().catch(() => undefined);
+      }, 800);
     });
     el.addEventListener("error", () => {
       const state = usePlayerStore.getState();
@@ -872,6 +940,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   pause: () => {
+    // Mark USER intent BEFORE the element pauses — the element's pause
+    // listener uses this to tell user pauses from system stall-pauses.
+    userPauseAt = Date.now();
     audio?.pause();
     set({ isPlaying: false, status: "paused" });
   },
@@ -879,6 +950,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   resume: () => {
     const state = get();
     if (!audio || !state.current) return;
+    userPauseAt = 0;
     if (!audio.src) {
       // Nothing loaded yet (e.g. after a hard refresh) — resolve and play.
       void startTrack(state.current, state.queue, state.index);
