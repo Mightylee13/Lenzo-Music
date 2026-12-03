@@ -342,8 +342,8 @@ function parseAlbum(d: unknown): EngineAlbum | null {
 
 /* ---------- search ---------- */
 
-async function runSearchQuery(term: string, hash: string, limit: number, auth: { token: string; clientToken: string }): Promise<Response> {
-  const variables = { searchTerm: term, offset: 0, limit, numberOfTopResults: 3, includeAudiobooks: false };
+async function runSearchQuery(term: string, hash: string, limit: number, auth: { token: string; clientToken: string }, offset = 0): Promise<Response> {
+  const variables = { searchTerm: term, offset, limit, numberOfTopResults: 3, includeAudiobooks: false };
   const params = new URLSearchParams({
     operationName: "searchDesktop",
     variables: JSON.stringify(variables),
@@ -368,11 +368,11 @@ export interface EngineSearchOutcome extends EngineSearchResult {
  * itself is down (callers fall back to the mirror API); returns .ok=false
  * (empty lists) when the engine answered but the catalogue has nothing.
  */
-export async function engineSearchRaw(query: string, limit = 24): Promise<EngineSearchOutcome> {
+export async function engineSearchRaw(query: string, limit = 24, offset = 0): Promise<EngineSearchOutcome> {
   const term = query.trim();
   if (!term) return { ...emptyResult(), ok: true };
   const s = state();
-  const key = `${term.toLowerCase()}::${limit}`;
+  const key = `${term.toLowerCase()}::${limit}::${offset}`;
   const hit = s.searchCache.get(key);
   if (hit) {
     if (Date.now() - hit.ts < (hit.ok ? SEARCH_TTL_OK : SEARCH_TTL_FAIL)) {
@@ -388,10 +388,10 @@ export async function engineSearchRaw(query: string, limit = 24): Promise<Engine
     const tryHashes = async (hashes: string[]): Promise<unknown | null> => {
       for (const hash of hashes) {
         if (!hash) continue;
-        let res = await runSearchQuery(term, hash, limit, auth);
+        let res = await runSearchQuery(term, hash, limit, auth, offset);
         if (res.status === 401) {
           auth = await getAuth(true);
-          res = await runSearchQuery(term, hash, limit, auth);
+          res = await runSearchQuery(term, hash, limit, auth, offset);
         }
         const json = (await res.json().catch(() => null)) as Unknown | null;
         const v2 = asRecord(asRecord(json)?.data)?.searchV2;

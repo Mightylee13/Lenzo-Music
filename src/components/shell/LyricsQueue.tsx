@@ -45,6 +45,7 @@ export function LyricsView({ className = "", variant = "panel" }: { className?: 
   const current = usePlayerStore((s) => s.current);
   const lyrics = usePlayerStore((s) => s.lyrics);
   const progress = usePlayerStore((s) => s.progress);
+  const resolving = usePlayerStore((s) => s.status === "resolving");
   const container = useRef<HTMLDivElement | null>(null);
   const activeRef = useRef<HTMLParagraphElement | null>(null);
   const lookupAttempts = useRef<Set<string>>(new Set());
@@ -70,21 +71,44 @@ export function LyricsView({ className = "", variant = "panel" }: { className?: 
     )}${current.duration ? `&duration=${Math.round(current.duration)}` : ""}`;
     // No AbortController/cleanup on purpose: StrictMode remounts this effect
     // in dev and the in-flight attempt must survive the first unmount.
-    fetch(q, { signal: AbortSignal.timeout(60000) })
-      .then((r) => r.json())
-      .then((data: { synced?: string | null; plain?: string | null }) => {
-        const state = usePlayerStore.getState();
-        if (state.current?.id !== trackId) return;
-        const synced = typeof data?.synced === "string" && data.synced.trim().length > 20 ? data.synced : null;
-        const plain = typeof data?.plain === "string" && data.plain.trim().length > 20 ? data.plain : null;
-        const chosen = synced ?? plain;
-        if (chosen && chosen !== state.lyrics) state.setLyrics(chosen);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        lookupAttempts.current.add(`done:${trackId}`);
-        setLookupDone(true);
-      });
+    let retried = 0;
+    const finish = () => {
+      lookupAttempts.current.add(`done:${trackId}`);
+      setLookupDone(true);
+    };
+    const attempt = (delayMs: number) => {
+      setTimeout(() => {
+        fetch(q, { signal: AbortSignal.timeout(60000) })
+          .then((r) => r.json())
+          .then((data: { synced?: string | null; plain?: string | null }) => {
+            const state = usePlayerStore.getState();
+            if (state.current?.id !== trackId) {
+              finish();
+              return;
+            }
+            const synced = typeof data?.synced === "string" && data.synced.trim().length > 20 ? data.synced : null;
+            const plain = typeof data?.plain === "string" && data.plain.trim().length > 20 ? data.plain : null;
+            const chosen = synced ?? plain;
+            if (chosen && chosen !== state.lyrics) state.setLyrics(chosen);
+            if (chosen) {
+              finish();
+              return;
+            }
+            // Empty answer — often because the lookup ran while the song
+            // was still resolving and the providers were queried too
+            // early. Retry twice (6 s, 15 s) instead of declaring "no
+            // lyrics" for the whole play session.
+            if (retried < 2) {
+              retried += 1;
+              attempt(retried === 1 ? 6000 : 9000);
+              return;
+            }
+            finish();
+          })
+          .catch(finish);
+      }, delayMs);
+    };
+    attempt(0);
   }, [current?.id, current?.title, current?.artist, current?.duration, lookupDone]);
 
   const lines = useMemo(() => parseLyrics(lyrics ?? ""), [lyrics]);
@@ -129,7 +153,7 @@ export function LyricsView({ className = "", variant = "panel" }: { className?: 
     const finished = current && lookupAttempts.current.has(`done:${current.id}`);
     return (
       <p className={`px-4 py-8 text-center text-sm ${overlay ? "text-white/70" : "text-muted"} ${className}`}>
-        {finished
+        {finished && !resolving
           ? "Lyrics are not available for this track — the providers do not carry them."
           : "Looking up lyrics…"}
       </p>

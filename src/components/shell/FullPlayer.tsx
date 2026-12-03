@@ -76,6 +76,11 @@ function Expanded({
   const repeat = usePlayerStore((s) => s.repeat);
   const status = usePlayerStore((s) => s.status);
   const busy = status === "resolving";
+  // Tap-through to the artist page from the title row (same key scheme the
+  // artist route resolves).
+  const artistId = current?.artist
+    ? `ar_${slug(current.artist.split(",")[0].trim())}`
+    : "";
 
   const store = usePlayerStore.getState();
   const session = useSession();
@@ -218,7 +223,13 @@ function Expanded({
                 {current.title}
                 {current.explicit && <span className="ml-1.5 rounded bg-white/10 px-1 text-[10px] font-bold text-muted">E</span>}
               </h2>
-              <p className="truncate text-sm text-muted">{current.artist}</p>
+              {artistId ? (
+                <Link href={`/artists/${encodeURIComponent(artistId)}`} className="block truncate text-sm text-muted transition hover:text-ink">
+                  {current.artist}
+                </Link>
+              ) : (
+                <p className="truncate text-sm text-muted">{current.artist}</p>
+              )}
             </div>
             {session.user && (
               <button
@@ -465,10 +476,10 @@ function MobileArtistSections({ current }: { current: Track }) {
 
   return (
     <>
-      {/* About the artist */}
+      {/* About the artist — the whole row opens the artist page */}
       <section>
         <h3 className="mb-3 text-base font-extrabold text-ink">About the artist</h3>
-        <div className="flex items-center gap-4">
+        <Link href={`/artists/${encodeURIComponent(artistId)}`} className="flex items-center gap-4 rounded-xl transition hover:bg-white/5">
           {artist?.image && (
             <Artwork
               src={artist.image}
@@ -487,7 +498,7 @@ function MobileArtistSections({ current }: { current: Track }) {
               {!ownTracks.length && !ownAlbums.length && "Artist in your catalogue"}
             </p>
           </div>
-        </div>
+        </Link>
       </section>
 
       {/* Explore more from the artist */}

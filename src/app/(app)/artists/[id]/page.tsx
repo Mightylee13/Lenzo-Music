@@ -2,8 +2,8 @@
 
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
-import { useState } from "react";
-import { BadgeCheck, ChevronLeft, Heart, UserRound, Play, Shuffle } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { BadgeCheck, ChevronLeft, Heart, Loader2, UserRound, Play, Shuffle } from "lucide-react";
 import Artwork from "@/components/ui/Artwork";
 import TrackList from "@/components/tracks/TrackList";
 import { EmptyState, ErrorState, BannerSkeleton } from "@/components/ui/skeletons";
@@ -16,7 +16,14 @@ import { useUi } from "@/lib/store/ui";
 import { slug } from "@/lib/api/normalizers";
 import type { Album, Artist, Track } from "@/types";
 
-type Payload = { artist: Artist | null; tracks: Track[]; albums: Album[]; related: Artist[] };
+type Payload = {
+  artist: Artist | null;
+  tracks: Track[];
+  albums: Album[];
+  related: Artist[];
+  hasMore?: boolean;
+  nextOffset?: number | null;
+};
 
 export default function ArtistPage() {
   const params = useParams<{ id: string }>();
@@ -27,6 +34,45 @@ export default function ArtistPage() {
   // Hooks must all run before any conditional return (React rules).
   const shuffleOn = usePlayerStore((s) => s.shuffle);
   const [bioExpanded, setBioExpanded] = useState(false);
+
+  // Load-more pagination: the server returns the raw lenzo offset the
+  // first page stopped at; each click fetches the next window from there.
+  const [extraTracks, setExtraTracks] = useState<Track[]>([]);
+  const [nextOffset, setNextOffset] = useState<number | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  useEffect(() => {
+    setExtraTracks([]);
+    setNextOffset(data?.nextOffset ?? null);
+    setLoadingMore(false);
+  }, [data]);
+
+  const allTracks = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Track[] = [];
+    for (const t of [...(data?.tracks ?? []), ...extraTracks]) {
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+      out.push(t);
+    }
+    return out;
+  }, [data, extraTracks]);
+
+  const loadMore = async () => {
+    if (loadingMore || nextOffset === null) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetch(`/api/music/artist/${encodeURIComponent(id)}/tracks?offset=${nextOffset}&limit=25`);
+      const json = (await res.json()) as { tracks?: Track[]; nextOffset?: number | null; error?: string };
+      if (!res.ok) throw new Error(json?.error ?? "Could not load more songs");
+      setExtraTracks((prev) => [...prev, ...(json.tracks ?? [])]);
+      setNextOffset(json.nextOffset ?? null);
+    } catch {
+      useUi.getState().showToast("Could not load more songs — try again", "error");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   if (loading) return <div className="animate-fade-in"><BannerSkeleton /></div>;
   if (error)
@@ -62,7 +108,6 @@ export default function ArtistPage() {
     );
 
   const following = session.isFollowingArtist(artist.id);
-  const tracks = data?.tracks ?? [];
   const albums = data?.albums ?? [];
 
   // Real collaborators: other artist names credited on this artist's tracks.
@@ -75,7 +120,7 @@ export default function ArtistPage() {
       if (seen.size >= 6) return;
       seen.set(name.toLowerCase(), name);
     };
-    for (const t of tracks) {
+    for (const t of allTracks) {
       for (const part of t.artist.split(/,|feat\.|&/)) note(part);
       const feat = t.title.match(/feat\.?\s+([^)]+)/i)?.[1];
       if (feat) note(feat);
@@ -84,80 +129,80 @@ export default function ArtistPage() {
   })();
 
   return (
-    <div className="flex flex-col gap-6 animate-fade-in">
+    <div className="flex flex-col gap-7 animate-fade-in">
       <BackButton />
-      {/* Compact header — same scale as the rest of the app */}
-      <header className="flex flex-wrap items-center gap-4 rounded-card bg-card p-4 md:gap-5 md:p-5">
-        <Artwork
-          src={artist.image}
-          seed={artist.id}
-          label={artist.name}
-          alt=""
-          className="size-16 shrink-0 rounded-full object-cover shadow-lg shadow-black/40 md:size-20"
-          loading="eager"
-        />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.14em] text-cyan">
-            {artist.verified && <BadgeCheck className="size-3.5" />}
-            <span>{artist.verified ? "Verified artist" : "Artist"}</span>
-          </div>
-          <h1 className="truncate text-2xl font-extrabold tracking-tight text-ink md:text-3xl">{artist.name}</h1>
-          <p className="mt-0.5 truncate text-xs text-muted">
-            {[
-              artist.monthlyListeners !== undefined ? `${formatCount(artist.monthlyListeners)} monthly listeners` : null,
-              artist.genre ?? null,
-              `${tracks.length} song${tracks.length === 1 ? "" : "s"} on Lenzo`,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </p>
+      {/* Banner */}
+      <header className="relative -mx-4 -mt-4 overflow-hidden rounded-b-card md:-mx-6 md:-mt-6" style={{ marginInline: "-1rem", marginTop: "-1rem" }}>
+        <div className="absolute inset-0">
+          <Artwork src={artist.image} seed={artist.id} label={artist.name} alt="" className="size-full object-cover opacity-40 blur-2xl" loading="eager" />
+          <div className="absolute inset-0 bg-gradient-to-t from-bg via-bg/40 to-transparent" />
         </div>
-        <div className="flex items-center gap-2">
-          {tracks.length > 0 && (
-            <button
-              type="button"
-              onClick={() => usePlayerStore.getState().playQueue(tracks, 0)}
-              className="flex items-center gap-1.5 rounded-pill bg-electric px-4 py-2 text-xs font-bold text-white shadow transition hover:bg-cyan"
-            >
-              <Play className="size-3.5 fill-current" /> Play
-            </button>
-          )}
-          {tracks.length > 1 && (
-            <button
-              type="button"
-              aria-label={shuffleOn ? "Shuffle on" : "Shuffle artist"}
-              aria-pressed={shuffleOn}
-              onClick={() => usePlayerStore.getState().toggleShuffle()}
-              className={`grid size-9 place-items-center rounded-full border transition ${
-                shuffleOn ? "border-cyan/60 bg-cyan/10 text-cyan" : "border-hairline text-ink hover:bg-white/6"
-              }`}
-            >
-              <Shuffle className="size-3.5" />
-            </button>
-          )}
-          {session.user && (
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  await session.toggleFollowArtist(artist);
-                  useUi.getState().showToast(following ? `Unfollowed ${artist.name}` : `Following ${artist.name}`, "success");
-                } catch (err) {
-                  useUi.getState().showToast(err instanceof Error ? err.message : "Sign in first", "error");
-                }
-              }}
-              className={`flex items-center gap-1.5 rounded-pill border px-3.5 py-2 text-xs font-bold transition ${
-                following ? "border-electric bg-electric/12 text-cyan" : "border-hairline text-muted hover:text-ink"
-              }`}
-            >
-              <Heart className={`size-3.5 ${following ? "fill-current" : ""}`} />
-              {following ? "Following" : "Follow"}
-            </button>
-          )}
+        <div className="relative flex flex-col gap-4 px-4 pb-6 pt-16 md:flex-row md:items-end md:px-6 md:pb-8 md:pt-24">
+          <Artwork
+            src={artist.image}
+            seed={artist.id}
+            label={artist.name}
+            alt=""
+            className="size-28 rounded-full object-cover shadow-2xl shadow-black/60 md:size-40"
+            loading="eager"
+          />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-cyan">
+              {artist.verified && <BadgeCheck className="size-4" />}
+              <span>{artist.verified ? "Verified artist" : "Artist"}</span>
+            </div>
+            <h1 className="mt-1 text-3xl font-extrabold tracking-tight text-ink md:text-6xl">{artist.name}</h1>
+            {artist.monthlyListeners !== undefined && (
+              <p className="mt-1 text-xs text-muted">{formatCount(artist.monthlyListeners)} monthly listeners{artist.genre ? ` · ${artist.genre}` : ""}</p>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5">
+            {allTracks.length > 0 && (
+              <button
+                type="button"
+                onClick={() => usePlayerStore.getState().playQueue(allTracks, 0)}
+                className="flex items-center gap-2 rounded-pill bg-electric px-6 py-3 text-sm font-bold text-white shadow-lg transition hover:bg-cyan"
+              >
+                <Play className="size-4 fill-current" /> Play
+              </button>
+            )}
+            {allTracks.length > 1 && (
+              <button
+                type="button"
+                aria-label={shuffleOn ? "Shuffle on" : "Shuffle artist"}
+                aria-pressed={shuffleOn}
+                onClick={() => usePlayerStore.getState().toggleShuffle()}
+                className={`grid size-11 place-items-center rounded-full border transition ${
+                  shuffleOn ? "border-cyan/60 bg-cyan/10 text-cyan" : "border-hairline text-ink hover:bg-white/6"
+                }`}
+              >
+                <Shuffle className="size-4" />
+              </button>
+            )}
+            {session.user && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await session.toggleFollowArtist(artist);
+                    useUi.getState().showToast(following ? `Unfollowed ${artist.name}` : `Following ${artist.name}`, "success");
+                  } catch (err) {
+                    useUi.getState().showToast(err instanceof Error ? err.message : "Sign in first", "error");
+                  }
+                }}
+                className={`flex items-center gap-2 rounded-pill border px-4 py-2.5 text-xs font-bold transition ${
+                  following ? "border-electric bg-electric/12 text-cyan" : "border-hairline text-muted hover:text-ink"
+                }`}
+              >
+                <Heart className={`size-3.5 ${following ? "fill-current" : ""}`} />
+                {following ? "Following" : "Follow"}
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* About — right up top, clamped to a few lines */}
+      {/* About — right under the banner, clamped to a few lines */}
       {(artist.bio || collaborators.length > 0) && (
         <section className="rounded-card bg-card/60 p-4">
           <h2 className="text-sm font-bold text-ink">About</h2>
@@ -177,9 +222,9 @@ export default function ArtistPage() {
               )}
             </>
           )}
-          {tracks.length > 0 && (
+          {allTracks.length > 0 && (
             <p className="mt-2 text-sm leading-relaxed text-muted">
-              Popular right now: {tracks.slice(0, 3).map((t) => `“${t.title}”`).join(", ")}.
+              Popular right now: {allTracks.slice(0, 3).map((t) => `“${t.title}”`).join(", ")}.
             </p>
           )}
           {collaborators.length > 0 && (
@@ -202,14 +247,27 @@ export default function ArtistPage() {
       )}
 
       <section>
-        <h2 className="mb-3 text-lg font-bold text-ink">Popular tracks</h2>
+        <h2 className="mb-3 text-xl font-extrabold text-ink">Popular tracks</h2>
         <TrackList
-          tracks={tracks}
+          tracks={allTracks}
           showIndex
           showAlbum
-          compact
+          compact={false}
           emptyMessage="No tracks found for this artist yet."
         />
+        {nextOffset !== null && (
+          <div className="mt-4 flex justify-center">
+            <button
+              type="button"
+              onClick={() => void loadMore()}
+              disabled={loadingMore}
+              className="flex items-center gap-2 rounded-pill border border-hairline px-5 py-2.5 text-xs font-bold text-ink transition hover:bg-white/6 disabled:opacity-60"
+            >
+              {loadingMore && <Loader2 className="size-3.5 animate-spin" />}
+              {loadingMore ? "Loading…" : "Load more songs"}
+            </button>
+          </div>
+        )}
       </section>
 
       {albums.length > 0 && (

@@ -10,7 +10,10 @@ export const LENZO_API_BASE = (
 ).replace(/\/+$/, "");
 
 const SEARCH_TIMEOUT_MS = 12000;
-const PROBE_TIMEOUT_MS = 20000;
+// A lenzo stream probe that hasn't answered in 10 s is almost always a
+// cold Render instance grinding through its converter chain — give up and
+// let the engine hedge win instead of sitting on a 20 s dead wire.
+const PROBE_TIMEOUT_MS = 10000;
 const PROBE_RANGE = "bytes=0-2047";
 
 async function fetchJson<T>(url: string, timeoutMs: number): Promise<T> {
@@ -99,10 +102,14 @@ interface LenzoSearchResponse {
   result?: LenzoSearchResult;
 }
 
-export async function lenzoSearch(q: string, limit = 24): Promise<SearchResults> {
+export async function lenzoSearch(q: string, limit = 24, offset = 0): Promise<SearchResults> {
   const term = (q || "").trim();
   if (!term) return { tracks: [], albums: [], artists: [], playlists: [], podcasts: [], total: 0 };
-  const url = `${LENZO_API_BASE}/api/spotify/search?q=${encodeURIComponent(term)}&limit=${limit}`;
+  // The upstream accepts limit 1-50 and a non-negative offset — clamp so
+  // paged callers can never build a 400 URL.
+  const capped = Math.min(50, Math.max(1, Math.round(limit)));
+  const start = Math.max(0, Math.round(offset) || 0);
+  const url = `${LENZO_API_BASE}/api/spotify/search?q=${encodeURIComponent(term)}&limit=${capped}&offset=${start}`;
   const payload = await fetchJson<LenzoSearchResponse>(url, SEARCH_TIMEOUT_MS);
   const data = payload?.result ?? {};
 

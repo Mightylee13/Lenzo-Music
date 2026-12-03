@@ -83,7 +83,7 @@ function cacheResolved(trackId: string, audio: ResolvedAudio): void {
 }
 
 /** Seconds before track end at which the next track starts loading. */
-const PRELOAD_AHEAD_SEC = 45;
+const PRELOAD_AHEAD_SEC = 75;
 let preloadEl: HTMLAudioElement | null = null;
 let preloadKey: string | null = null;
 

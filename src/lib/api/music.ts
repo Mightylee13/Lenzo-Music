@@ -680,6 +680,50 @@ export async function lookupArtist(name: string): Promise<{ tracks: Track[]; alb
   });
 }
 
+/** A track belongs to the artist when ANY credited name matches (features count). */
+function trackBelongsToArtist(t: Track, artistKey: string): boolean {
+  return t.artist.split(",").some((part) => slug(part) === artistKey);
+}
+
+/**
+ * One page of an artist's tracks. `offset` walks RAW result rows — not
+ * filtered rows — so paging never repeats, and rows where the artist is
+ * only a featured credit are kept.
+ *
+ * Page 1 comes from lenzo (fastest, warm). Continuations come from the
+ * ENGINE's direct Spotify catalogue search, which supports real offsets —
+ * lenzo's search currently ignores its offset param (verified live), so
+ * it can only ever serve the first window.
+ */
+export async function artistTracksPage(
+  name: string,
+  offset = 0,
+  limit = 25,
+): Promise<{ tracks: Track[]; hasMore: boolean; nextOffset: number | null }> {
+  const q = (name || "").trim();
+  const artistKey = slug(q.split(",")[0]);
+  if (!q || !artistKey) return { tracks: [], hasMore: false, nextOffset: null };
+  return cached(`artist-tracks:${q.toLowerCase()}:${offset}:${limit}`, SEARCH_TTL, async () => {
+    let raw: Track[];
+    if (offset === 0) {
+      raw = (await lenzoSearch(q, limit, 0)).tracks;
+    } else {
+      const engine = await engineSearchRaw(q, limit, offset);
+      raw = engine.tracks.map(engineTrackToTrack);
+    }
+    const seen = new Set<string>();
+    const tracks: Track[] = [];
+    for (const t of raw) {
+      if (seen.has(t.id)) continue;
+      if (!trackBelongsToArtist(t, artistKey)) continue;
+      seen.add(t.id);
+      tracks.push(t);
+    }
+    const hasMore = raw.length >= limit;
+    return { tracks, hasMore, nextOffset: hasMore ? offset + limit : null };
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Audio resolution                                                    */
 /* ------------------------------------------------------------------ */
@@ -719,7 +763,7 @@ function providerFor(url: string): "spotify-v2" | "ytmp3" | "soundcloud" | null 
 }
 
 /** How long an attempt gets as sole runner before the next joins (hedged start). */
-const HEDGE_HEADSTART_MS = 3500;
+const HEDGE_HEADSTART_MS = 2500;
 /**
  * One hung/slow converter can never hold the whole resolve: every attempt
  * is raced against this per-attempt ceiling, and the whole hedge is raced
@@ -1430,30 +1474,44 @@ export async function fetchLyrics(title: string, artist: string, durationSec?: n
   if (!title.trim()) return { synced: null, plain: null, source: null };
   const q = `${title}|${artist}`.trim().toLowerCase();
 
-  return cached(`lyrics:${q}`, 60 * 60 * 1000, async () => {
-    // Lenzo API first — same LRCLIB source but through their server
-    // (a different IP, so our requests aren't the ones rate-limited).
-    try {
-      const viaLenzo = await lenzoLyrics(title, artist);
-      if (viaLenzo.synced || viaLenzo.plain) {
-        return { synced: viaLenzo.synced, plain: viaLenzo.plain, source: "lrclib" };
-      }
-    } catch {
-      // Lenzo cold/unavailable — direct LRCLIB below.
-    }
+  // A fresh "nothing found" answer is served from memory for 60 s — long
+  // enough to absorb repeats, short enough that a track whose lyrics DO
+  // exist is found on the next try. (The old code cached the empty answer
+  // for the full hour, so "no lyrics" stuck until the server restarted.)
+  const emptyAt = lyricsEmptyMemo.get(q);
+  if (emptyAt && Date.now() - emptyAt < 60_000) return { synced: null, plain: null, source: null };
 
-    const lrclib = await lookupLrclib(title, artist, durationSec);
-    if (lrclib.synced || lrclib.plain) return lrclib;
+  try {
+    return await cached(`lyrics:${q}`, 60 * 60 * 1000, async () => {
+      // Lenzo and LRCLIB are the same source behind different servers —
+      // query them CONCURRENTLY and take the first useful answer. Lenzo
+      // cold starts (Render) used to serialize in front of LRCLIB and
+      // doubled the wait on every uncached lookup.
+      const [viaLenzo, lrclib] = await Promise.all([
+        lenzoLyrics(title, artist).then(
+          (r) => (r.synced || r.plain ? { synced: r.synced, plain: r.plain, source: "lrclib" as const } : null),
+          () => null,
+        ),
+        lookupLrclib(title, artist, durationSec),
+      ]);
+      const best = viaLenzo ?? lrclib;
+      if (best && (best.synced || best.plain)) return best;
 
-    try {
-      const plain = await fetchYtmp3Lyrics(title, artist);
-      if (plain) return { synced: null, plain, source: "ytmp3" };
-    } catch {
-      // No lyrics anywhere — callers render an honest "not available".
-    }
+      const plain = await fetchYtmp3Lyrics(title, artist).catch(() => null);
+      if (plain) return { synced: null, plain, source: "ytmp3" as const };
+
+      // Throwing keeps the empty answer out of the cache entirely — the
+      // next request starts a fresh lookup instead of serving the stale
+      // "no lyrics" for an hour.
+      throw new Error("no lyrics found");
+    });
+  } catch {
+    lyricsEmptyMemo.set(q, Date.now());
     return { synced: null, plain: null, source: null };
-  });
+  }
 }
+
+const lyricsEmptyMemo = new Map<string, number>();
 
 /* ------------------------------------------------------------------ */
 /* Connection test + diagnostics                                        */
