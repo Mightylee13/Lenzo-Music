@@ -3,6 +3,7 @@ import { callUpstream } from "@/lib/api/client";
 import { chartPlaylistById, defaultChartPlaylists } from "@/lib/api/charts";
 import { curatedGenrePlaylist } from "@/lib/api/curated";
 import { searchAll, searchTracks } from "@/lib/api/music";
+import { lenzoSearch } from "@/lib/api/lenzoApi";
 import { albumsFromTracks, normalizeSpotifyTracks } from "@/lib/api/normalizers";
 import { engineAlbumToAlbum, engineSearchRaw } from "@/lib/server/spotifyEngine";
 import { getSessionUser } from "@/lib/auth/session";
@@ -112,6 +113,36 @@ const NEW_RELEASE_ARTISTS = [
   "tems", "tyla", "odumodublvck", "rugerr", "cassette", "fave",
 ];
 
+/** Deterministic daily shuffle so the shelf mixes up day to day. */
+function rotateByDay<T>(list: T[], day: number): T[] {
+  const copy = [...list];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = (day * 7 + i * 13) % (i + 1);
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+async function lenzoNewReleases(): Promise<Album[]> {
+  const year = String(new Date().getFullYear());
+  const day = Math.floor(Date.now() / 86_400_000);
+  const scans = await Promise.allSettled(
+    rotateByDay(NEW_RELEASE_ARTISTS, day).map((artist) => withUpstreamSlot(() => lenzoSearch(artist, 24))),
+  );
+  const byId = new Map<string, Album>();
+  for (const scan of scans) {
+    if (scan.status !== "fulfilled") continue;
+    for (const a of scan.value.albums) {
+      if (String(a.year ?? "") !== year) continue;
+      if (!byId.has(a.id)) byId.set(a.id, a);
+    }
+  }
+  const list = [...byId.values()];
+  // Newest first — the shelf leads with the most recent drops.
+  list.sort((x, y) => (y.releaseDate ?? "").localeCompare(x.releaseDate ?? ""));
+  return list;
+}
+
 async function engineNewReleases(): Promise<Album[]> {
   const now = new Date();
   const yearsToTry = now.getMonth() === 0 ? [now.getFullYear(), now.getFullYear() - 1] : [now.getFullYear()];
@@ -163,26 +194,32 @@ async function buildSectionPayload(
       return { id: section.id, title: section.title, kind: "tracks", tracks: merged.slice(0, 10) };
     }
     case "charts": {
-      const chart = await withUpstreamSlot(() => searchTracks("top 50 hits", "spotify")).catch(() => null);
-      const live = chart?.tracks ?? [];
+      // THE REAL CHART — Apple Music "Most Played" for Nigeria, the same
+      // official list that updates on Apple's side. The old text query
+      // ("top 50 hits") matched whatever the upstream guessed, so the
+      // shelf showed the same rows every single day.
+      const chart = await withUpstreamSlot(() => chartPlaylistById("chart-apple-ng")).catch(() => null);
+      if (chart?.tracks?.length) {
+        return { id: section.id, title: section.title, kind: "charts", tracks: chart.tracks.slice(0, 30) };
+      }
+      const fallbackQuery = await withUpstreamSlot(() => searchTracks("top hits", "spotify")).catch(() => null);
+      const live = fallbackQuery?.tracks ?? [];
       if (live.length) {
         return { id: section.id, title: section.title, kind: "charts", tracks: live.slice(0, 30) };
       }
-      // Upstream empty/flaked — the official Apple chart takes over so the
-      // shelf never dies (these titles resolve through the network too).
-      const appleChart = await chartPlaylistById("chart-apple-ng").catch(() => null);
-      return {
-        id: section.id,
-        title: section.title,
-        kind: "charts",
-        tracks: (appleChart?.tracks ?? demoShelfTracks(30)).slice(0, 30),
-      };
+      // Everything failed — the demo shelf keeps the row non-empty.
+      return { id: section.id, title: section.title, kind: "charts", tracks: demoShelfTracks(30) };
     }
     case "new-releases": {
-      // THE ENGINE — real catalogue "just out": scan major artists'
-      // discographies and keep only current-year releases, newest first.
-      // The old mirror query ("new releases this week") returned whatever
-      // the upstream guessed, which is why the shelf never showed the new.
+      // LENZO API first — fast, reliable catalogue scans of major artists'
+      // discographies, keeping only current-year releases, newest first.
+      // The artist order rotates daily so the shelf visibly changes.
+      // (The old mirror query "new releases this week" returned whatever
+      // the upstream guessed, which is why the shelf never showed the new.)
+      const lenzoReleases = await withUpstreamSlot(() => lenzoNewReleases()).catch(() => []);
+      if (lenzoReleases.length) {
+        return { id: section.id, title: section.title, kind: "albums", albums: lenzoReleases.slice(0, 14) };
+      }
       const engineReleases = await withUpstreamSlot(() => engineNewReleases()).catch(() => []);
       if (engineReleases.length) {
         return { id: section.id, title: section.title, kind: "albums", albums: engineReleases.slice(0, 14) };
@@ -198,7 +235,10 @@ async function buildSectionPayload(
       };
     }
     case "recommended-artists": {
-      const results = await withUpstreamSlot(() => searchAll("afrobeats rnb pop hip-hop")).catch(() => null);
+      // Rotates daily so the artist shelf is not the same list forever.
+      const day = Math.floor(Date.now() / 86_400_000);
+      const moods = rotateByDay(["afrobeats", "amapiano", "nigerian pop", "alte", "afro fusion", "rnb", "hip-hop", "dancehall", "gospel", "highlife"], day);
+      const results = await withUpstreamSlot(() => searchAll(`${moods[0]} ${moods[1]}`)).catch(() => null);
       return { id: section.id, title: section.title, kind: "artists", artists: (results?.artists ?? []).slice(0, 12) };
     }
     case "top-nigeria":

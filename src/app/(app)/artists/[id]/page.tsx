@@ -2,10 +2,9 @@
 
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
+import { useState } from "react";
 import { BadgeCheck, ChevronLeft, Heart, UserRound, Play, Shuffle } from "lucide-react";
 import Artwork from "@/components/ui/Artwork";
-import MediaCard from "@/components/ui/MediaCard";
-import Section from "@/components/ui/Section";
 import TrackList from "@/components/tracks/TrackList";
 import { EmptyState, ErrorState, BannerSkeleton } from "@/components/ui/skeletons";
 import { formatCount } from "@/lib/client/fetcher";
@@ -27,6 +26,7 @@ export default function ArtistPage() {
   const ui = useUi();
   // Hooks must all run before any conditional return (React rules).
   const shuffleOn = usePlayerStore((s) => s.shuffle);
+  const [bioExpanded, setBioExpanded] = useState(false);
 
   if (loading) return <div className="animate-fade-in"><BannerSkeleton /></div>;
   if (error)
@@ -84,159 +84,177 @@ export default function ArtistPage() {
   })();
 
   return (
-    <div className="flex flex-col gap-7 animate-fade-in">
+    <div className="flex flex-col gap-6 animate-fade-in">
       <BackButton />
-      {/* Banner */}
-      <header className="relative -mx-4 -mt-4 overflow-hidden rounded-b-card md:-mx-6 md:-mt-6" style={{ marginInline: "-1rem", marginTop: "-1rem" }}>
-        <div className="absolute inset-0">
-          <Artwork src={artist.image} seed={artist.id} label={artist.name} alt="" className="size-full object-cover opacity-40 blur-2xl" loading="eager" />
-          <div className="absolute inset-0 bg-gradient-to-t from-bg via-bg/40 to-transparent" />
+      {/* Compact header — same scale as the rest of the app */}
+      <header className="flex flex-wrap items-center gap-4 rounded-card bg-card p-4 md:gap-5 md:p-5">
+        <Artwork
+          src={artist.image}
+          seed={artist.id}
+          label={artist.name}
+          alt=""
+          className="size-16 shrink-0 rounded-full object-cover shadow-lg shadow-black/40 md:size-20"
+          loading="eager"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.14em] text-cyan">
+            {artist.verified && <BadgeCheck className="size-3.5" />}
+            <span>{artist.verified ? "Verified artist" : "Artist"}</span>
+          </div>
+          <h1 className="truncate text-2xl font-extrabold tracking-tight text-ink md:text-3xl">{artist.name}</h1>
+          <p className="mt-0.5 truncate text-xs text-muted">
+            {[
+              artist.monthlyListeners !== undefined ? `${formatCount(artist.monthlyListeners)} monthly listeners` : null,
+              artist.genre ?? null,
+              `${tracks.length} song${tracks.length === 1 ? "" : "s"} on Lenzo`,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
         </div>
-        <div className="relative flex flex-col gap-4 px-4 pb-6 pt-16 md:flex-row md:items-end md:px-6 md:pb-8 md:pt-24">
-          <Artwork
-            src={artist.image}
-            seed={artist.id}
-            label={artist.name}
-            alt=""
-            className="size-28 rounded-full object-cover shadow-2xl shadow-black/60 md:size-40"
-            loading="eager"
-          />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-cyan">
-              {artist.verified && <BadgeCheck className="size-4" />}
-              <span>{artist.verified ? "Verified artist" : "Artist"}</span>
-            </div>
-            <h1 className="mt-1 text-3xl font-extrabold tracking-tight text-ink md:text-6xl">{artist.name}</h1>
-            {artist.monthlyListeners !== undefined && (
-              <p className="mt-1 text-xs text-muted">{formatCount(artist.monthlyListeners)} monthly listeners{artist.genre ? ` · ${artist.genre}` : ""}</p>
-            )}
-          </div>
-          <div className="flex items-center gap-2.5">
-            {tracks.length > 0 && (
-              <button
-                type="button"
-                onClick={() => usePlayerStore.getState().playQueue(tracks, 0)}
-                className="flex items-center gap-2 rounded-pill bg-electric px-6 py-3 text-sm font-bold text-white shadow-lg transition hover:bg-cyan"
-              >
-                <Play className="size-4 fill-current" /> Play
-              </button>
-            )}
-            {tracks.length > 1 && (
-              <button
-                type="button"
-                aria-label={shuffleOn ? "Shuffle on" : "Shuffle artist"}
-                aria-pressed={shuffleOn}
-                onClick={() => usePlayerStore.getState().toggleShuffle()}
-                className={`grid size-11 place-items-center rounded-full border transition ${
-                  shuffleOn ? "border-cyan/60 bg-cyan/10 text-cyan" : "border-hairline text-ink hover:bg-white/6"
-                }`}
-              >
-                <Shuffle className="size-4" />
-              </button>
-            )}
-            {session.user && (
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await session.toggleFollowArtist(artist);
-                    useUi.getState().showToast(following ? `Unfollowed ${artist.name}` : `Following ${artist.name}`, "success");
-                  } catch (err) {
-                    useUi.getState().showToast(err instanceof Error ? err.message : "Sign in first", "error");
-                  }
-                }}
-                className={`flex items-center gap-2 rounded-pill border px-4 py-2.5 text-xs font-bold transition ${
-                  following ? "border-electric bg-electric/12 text-cyan" : "border-hairline text-muted hover:text-ink"
-                }`}
-              >
-                <Heart className={`size-3.5 ${following ? "fill-current" : ""}`} />
-                {following ? "Following" : "Follow"}
-              </button>
-            )}
-          </div>
+        <div className="flex items-center gap-2">
+          {tracks.length > 0 && (
+            <button
+              type="button"
+              onClick={() => usePlayerStore.getState().playQueue(tracks, 0)}
+              className="flex items-center gap-1.5 rounded-pill bg-electric px-4 py-2 text-xs font-bold text-white shadow transition hover:bg-cyan"
+            >
+              <Play className="size-3.5 fill-current" /> Play
+            </button>
+          )}
+          {tracks.length > 1 && (
+            <button
+              type="button"
+              aria-label={shuffleOn ? "Shuffle on" : "Shuffle artist"}
+              aria-pressed={shuffleOn}
+              onClick={() => usePlayerStore.getState().toggleShuffle()}
+              className={`grid size-9 place-items-center rounded-full border transition ${
+                shuffleOn ? "border-cyan/60 bg-cyan/10 text-cyan" : "border-hairline text-ink hover:bg-white/6"
+              }`}
+            >
+              <Shuffle className="size-3.5" />
+            </button>
+          )}
+          {session.user && (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await session.toggleFollowArtist(artist);
+                  useUi.getState().showToast(following ? `Unfollowed ${artist.name}` : `Following ${artist.name}`, "success");
+                } catch (err) {
+                  useUi.getState().showToast(err instanceof Error ? err.message : "Sign in first", "error");
+                }
+              }}
+              className={`flex items-center gap-1.5 rounded-pill border px-3.5 py-2 text-xs font-bold transition ${
+                following ? "border-electric bg-electric/12 text-cyan" : "border-hairline text-muted hover:text-ink"
+              }`}
+            >
+              <Heart className={`size-3.5 ${following ? "fill-current" : ""}`} />
+              {following ? "Following" : "Follow"}
+            </button>
+          )}
         </div>
       </header>
 
+      {/* About — right up top, clamped to a few lines */}
+      {(artist.bio || collaborators.length > 0) && (
+        <section className="rounded-card bg-card/60 p-4">
+          <h2 className="text-sm font-bold text-ink">About</h2>
+          {artist.bio && (
+            <>
+              <p className={`mt-1.5 whitespace-pre-line text-sm leading-relaxed text-muted ${bioExpanded ? "" : "line-clamp-3"}`}>
+                {artist.bio}
+              </p>
+              {artist.bio.length > 220 && (
+                <button
+                  type="button"
+                  onClick={() => setBioExpanded((v) => !v)}
+                  className="mt-1 text-xs font-bold text-cyan hover:underline"
+                >
+                  {bioExpanded ? "Show less" : "Show more"}
+                </button>
+              )}
+            </>
+          )}
+          {tracks.length > 0 && (
+            <p className="mt-2 text-sm leading-relaxed text-muted">
+              Popular right now: {tracks.slice(0, 3).map((t) => `“${t.title}”`).join(", ")}.
+            </p>
+          )}
+          {collaborators.length > 0 && (
+            <>
+              <p className="mt-3 text-[11px] font-bold uppercase tracking-[0.14em] text-faint">Appears with</p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {collaborators.map((name) => (
+                  <Link
+                    key={name}
+                    href={`/artists/${`ar_${slug(name)}`}`}
+                    className="rounded-pill bg-white/6 px-3 py-1.5 text-xs font-semibold text-ink hover:bg-white/10"
+                  >
+                    {name}
+                  </Link>
+                ))}
+              </div>
+            </>
+          )}
+        </section>
+      )}
+
       <section>
-        <h2 className="mb-3 text-xl font-extrabold text-ink">Popular tracks</h2>
+        <h2 className="mb-3 text-lg font-bold text-ink">Popular tracks</h2>
         <TrackList
           tracks={tracks}
           showIndex
           showAlbum
-          compact={false}
+          compact
           emptyMessage="No tracks found for this artist yet."
         />
       </section>
 
       {albums.length > 0 && (
-        <Section title="Albums & singles" href={undefined}>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
-            {albums.map((al) => (
-              <MediaCard
-                key={al.id}
-                artwork={al.artwork}
-                seed={al.id}
-                label={al.title}
-                title={al.title}
-                subtitle={`${albumTypeLabel(al.type)}${al.year ? ` · ${al.year}` : ""}${al.trackCount ? ` · ${al.trackCount} tracks` : ""}`}
-                badge={albumTypeLabel(al.type)}
-                href={`/albums/${al.id}`}
-              />
+        <section>
+          <h2 className="mb-3 text-lg font-bold text-ink">Albums & singles</h2>
+          <div className="hide-scrollbar -mx-1 flex snap-x gap-3 overflow-x-auto px-1 pb-1">
+            {albums.slice(0, 20).map((al) => (
+              <Link key={al.id} href={`/albums/${al.id}`} className="w-24 shrink-0 snap-start text-left md:w-28">
+                <Artwork
+                  src={al.artwork}
+                  seed={al.id}
+                  label={al.title}
+                  alt={al.title}
+                  className="aspect-square w-full rounded-xl object-cover shadow-lg shadow-black/40"
+                />
+                <p className="mt-1.5 truncate text-xs font-bold text-ink">{al.title}</p>
+                <p className="truncate text-[11px] text-muted">
+                  {albumTypeLabel(al.type)}
+                  {al.year ? ` · ${al.year}` : ""}
+                </p>
+              </Link>
             ))}
           </div>
-        </Section>
+        </section>
       )}
 
       {data && data.related.length > 0 && (
-        <Section title="Fans also like">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
+        <section>
+          <h2 className="mb-3 text-lg font-bold text-ink">Fans also like</h2>
+          <div className="hide-scrollbar -mx-1 flex gap-4 overflow-x-auto px-1 pb-1">
             {data.related.slice(0, 12).map((a) => (
-              <MediaCard
-                key={a.id}
-                artwork={a.image}
-                seed={a.id}
-                label={a.name}
-                title={a.name}
-                subtitle="Artist"
-                badge="Artist"
-                href={`/artists/${a.id}`}
-                round
-              />
+              <Link key={a.id} href={`/artists/${a.id}`} className="w-16 shrink-0 text-center md:w-20">
+                <Artwork
+                  src={a.image}
+                  seed={a.id}
+                  label={a.name}
+                  alt={a.name}
+                  className="aspect-square w-full rounded-full object-cover"
+                />
+                <p className="mt-1 truncate text-[11px] font-semibold text-muted">{a.name}</p>
+              </Link>
             ))}
           </div>
-        </Section>
+        </section>
       )}
-
-      <section className="max-w-3xl rounded-card bg-card/60 p-5">
-        <h2 className="text-sm font-bold text-ink">About</h2>
-        {artist.bio && (
-          <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-muted">{artist.bio}</p>
-        )}
-        {/* Facts derived from the real catalogue — never fabricated. */}
-        <p className="mt-2 text-sm leading-relaxed text-muted">
-          {artist.name} has {tracks.length} track{tracks.length === 1 ? "" : "s"}
-          {albums.length > 0 ? ` across ${albums.length} release${albums.length === 1 ? "" : "s"}` : ""} available on Lenzo Music.
-          {tracks.length > 0 && (
-            <> Currently popular on the platform: {tracks.slice(0, 3).map((t) => `“${t.title}”`).join(", ")}.</>
-          )}
-        </p>
-        {collaborators.length > 0 && (
-          <>
-            <p className="mt-3 text-[11px] font-bold uppercase tracking-[0.14em] text-faint">Appears with</p>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {collaborators.map((name) => (
-                <Link
-                  key={name}
-                  href={`/artists/${`ar_${slug(name)}`}`}
-                  className="rounded-pill bg-white/6 px-3 py-1.5 text-xs font-semibold text-ink hover:bg-white/10"
-                >
-                  {name}
-                </Link>
-              ))}
-            </div>
-          </>
-        )}
-      </section>
     </div>
   );
 }

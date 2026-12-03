@@ -45,6 +45,7 @@ export function slugifyText(value: string): string {
 }
 
 function normalizeReleaseDate(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 1900) return `${Math.floor(value)}-01-01`;
   if (typeof value !== "string" || !value) return undefined;
   if (/^\d{4}-\d{2}-\d{2}/.test(value)) return value.slice(0, 10);
   if (/^\d{4}$/.test(value)) return `${value}-01-01`;

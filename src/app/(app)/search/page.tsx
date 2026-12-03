@@ -3,10 +3,8 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { SearchIcon, Play, X } from "lucide-react";
+import { SearchIcon, Play, X, ChevronRight } from "lucide-react";
 import Artwork from "@/components/ui/Artwork";
-import MediaCard from "@/components/ui/MediaCard";
-import Section from "@/components/ui/Section";
 import { EmptyState, ErrorState, TrackListSkeleton } from "@/components/ui/skeletons";
 import { useApi, useDebounced } from "@/lib/client/hooks";
 import { albumTypeLabel } from "@/lib/labels";
@@ -537,53 +535,67 @@ function SearchResultsView({ results, query, tracks }: { results: SearchResults;
       )}
 
       {albumRows.length > 0 && (
-        <Section title="Albums & EPs">
-          {albumRows.map((row) => (
-            <MediaCard
-              key={row.id}
-              artwork={row.artwork}
-              seed={row.id}
-              label={row.title}
-              title={row.title}
-              subtitle={row.subtitle}
-              href={row.href && /^https?:\/\//.test(row.href) ? undefined : row.href}
-              className="w-[150px] shrink-0 snap-start md:w-[176px]"
-            />
-          ))}
-        </Section>
+        <section>
+          <h2 className="mb-1 px-1 text-lg font-bold text-ink">Albums & EPs</h2>
+          <div className="flex flex-col">
+            {albumRows.slice(0, 6).map((row) => (
+              <Link
+                key={row.id}
+                href={row.href && /^https?:\/\//.test(row.href) ? `/albums/${row.id.replace(/^al-/, "")}` : row.href ?? `/albums/${row.id.replace(/^al-/, "")}`}
+                className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
+              >
+                <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className="size-11 shrink-0 rounded-lg object-cover" loading="lazy" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-bold text-ink">{row.title}</span>
+                  <span className="block truncate text-xs text-muted">{row.subtitle}</span>
+                </span>
+                <ChevronRight className="size-4 shrink-0 text-faint" />
+              </Link>
+            ))}
+          </div>
+        </section>
       )}
       {artistRows.length > 0 && (
-        <Section title="Artists">
-          {artistRows.map((row) => (
-            <MediaCard
-              key={row.id}
-              artwork={row.artwork}
-              seed={row.id}
-              label={row.title}
-              title={row.title}
-              subtitle="Artist"
-              round
-              href={row.href}
-              className="w-[150px] shrink-0 snap-start md:w-[176px]"
-            />
-          ))}
-        </Section>
+        <section>
+          <h2 className="mb-1 px-1 text-lg font-bold text-ink">Artists</h2>
+          <div className="flex flex-col">
+            {artistRows.slice(0, 6).map((row) => (
+              <Link
+                key={row.id}
+                href={row.href ?? `/artists/${row.id.replace(/^ar-/, "")}`}
+                className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
+              >
+                <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className="size-11 shrink-0 rounded-full object-cover" loading="lazy" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-bold text-ink">{row.title}</span>
+                  <span className="block truncate text-xs text-muted">{row.subtitle}</span>
+                </span>
+                <ChevronRight className="size-4 shrink-0 text-faint" />
+              </Link>
+            ))}
+          </div>
+        </section>
       )}
       {playlistRows.length > 0 && (
-        <Section title="Playlists">
-          {playlistRows.map((row) => (
-            <MediaCard
-              key={row.id}
-              artwork={row.artwork}
-              seed={row.id}
-              label={row.title}
-              title={row.title}
-              subtitle={row.subtitle}
-              href={row.href}
-              className="w-[150px] shrink-0 snap-start md:w-[176px]"
-            />
-          ))}
-        </Section>
+        <section>
+          <h2 className="mb-1 px-1 text-lg font-bold text-ink">Playlists</h2>
+          <div className="flex flex-col">
+            {playlistRows.slice(0, 6).map((row) => (
+              <Link
+                key={row.id}
+                href={row.href ?? "/playlists"}
+                className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
+              >
+                <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className="size-11 shrink-0 rounded-lg object-cover" loading="lazy" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-bold text-ink">{row.title}</span>
+                  <span className="block truncate text-xs text-muted">{row.subtitle}</span>
+                </span>
+                <ChevronRight className="size-4 shrink-0 text-faint" />
+              </Link>
+            ))}
+          </div>
+        </section>
       )}
     </div>
   );
@@ -602,17 +614,17 @@ function TopResultCard({ row, isPlaying }: { row: { kind: string; id: string; ti
         seed={row.id}
         label={row.title}
         alt=""
-        className={`size-24 shrink-0 object-cover shadow-lg shadow-black/40 md:size-28 ${row.round ? "rounded-full" : "rounded-xl"}`}
+        className={`size-12 shrink-0 object-cover shadow-lg shadow-black/40 ${row.round ? "rounded-full" : "rounded-lg"}`}
         loading="lazy"
       />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[10px] font-bold uppercase tracking-[0.2em] text-muted">Top result</span>
-        <span className="mt-1 block truncate text-xl font-extrabold tracking-tight text-ink md:text-2xl">{row.title}</span>
-        <span className="mt-0.5 block truncate text-xs text-muted">{row.subtitle}</span>
+        <span className="mt-0.5 block truncate text-sm font-extrabold tracking-tight text-ink">{row.title}</span>
+        <span className="block truncate text-xs text-muted">{row.subtitle}</span>
       </span>
       {isCurrentSong && (
-        <span className="grid size-11 shrink-0 place-items-center rounded-full bg-electric text-white shadow-lg">
-          <Play className="size-5 fill-current" />
+        <span className="grid size-9 shrink-0 place-items-center rounded-full bg-electric text-white shadow-lg">
+          <Play className="size-4 fill-current" />
         </span>
       )}
     </>
@@ -623,14 +635,14 @@ function TopResultCard({ row, isPlaying }: { row: { kind: string; id: string; ti
       <button
         type="button"
         onClick={() => (usePlayerStore.getState().current?.id === row.track!.id ? toggle() : playTrack(row.track!, [row.track!]))}
-        className="flex w-full items-center gap-4 rounded-card bg-card p-4 text-left transition-all hover:bg-elevated"
+        className="flex w-full items-center gap-3 rounded-card bg-card p-3 text-left transition-all hover:bg-elevated"
       >
         {body}
       </button>
     );
   }
   return (
-    <Link href={row.kind === "artist" ? `/artists/${row.id.replace(/^ar-/, "")}` : `/albums/${row.id.replace(/^al-/, "")}`} className="flex w-full items-center gap-4 rounded-card bg-card p-4 transition-all hover:bg-elevated">
+    <Link href={row.kind === "artist" ? `/artists/${row.id.replace(/^ar-/, "")}` : `/albums/${row.id.replace(/^al-/, "")}`} className="flex w-full items-center gap-3 rounded-card bg-card p-3 transition-all hover:bg-elevated">
       {body}
     </Link>
   );
