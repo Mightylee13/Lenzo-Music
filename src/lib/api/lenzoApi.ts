@@ -169,6 +169,150 @@ export async function lenzoSearch(q: string, limit = 24): Promise<SearchResults>
   };
 }
 
+/* ============================================================
+   LYRICS — lenzo /api/spotify/lyrics (LRCLIB via their server:
+   a different IP for when LRCLIB rate-limits ours)
+   ============================================================ */
+
+export interface LenzoLyrics {
+  synced: string | null;
+  plain: string | null;
+}
+
+interface LenzoLyricsResult {
+  available?: boolean;
+  plainLyrics?: string | null;
+  syncedLyrics?: string | null;
+}
+
+/** LRCLIB lyrics (plain + synced) via the lenzo API. Throws on failure. */
+export async function lenzoLyrics(title: string, artist: string): Promise<LenzoLyrics> {
+  const url = `${LENZO_API_BASE}/api/spotify/lyrics?title=${encodeURIComponent(title)}&artist=${encodeURIComponent(artist)}`;
+  const payload = await fetchJson<{ result?: LenzoLyricsResult }>(url, 12000);
+  const r = payload?.result;
+  if (!r?.available) throw new Error("lenzo lyrics: none available");
+  return {
+    synced: typeof r.syncedLyrics === "string" && r.syncedLyrics.trim() ? r.syncedLyrics : null,
+    plain: typeof r.plainLyrics === "string" && r.plainLyrics.trim() ? r.plainLyrics : null,
+  };
+}
+
+/* ============================================================
+   ARTIST BIO — lenzo /api/music/artist-bio (TheAudioDB →
+   Wikipedia fallback, plus genre and Deezer stats)
+   ============================================================ */
+
+export interface LenzoArtistBio {
+  name: string;
+  biography: string;
+  genre?: string;
+  thumbnail?: string;
+}
+
+/** In-process memo (30 min) so artist page views don't re-hit the API. */
+const bioMemo = new Map<string, { value: LenzoArtistBio | null; expires: number }>();
+
+/** Biography + genre for an artist name. Null when nothing found. */
+export async function lenzoArtistBio(name: string): Promise<LenzoArtistBio | null> {
+  const key = name.trim().toLowerCase();
+  if (!key) return null;
+  const hit = bioMemo.get(key);
+  if (hit && hit.expires > Date.now()) return hit.value;
+  try {
+    const url = `${LENZO_API_BASE}/api/music/artist-bio?artist=${encodeURIComponent(name.trim())}`;
+    const payload = await fetchJson<{
+      result?: {
+        name?: string | null;
+        biography?: string | null;
+        genre?: string | null;
+        thumbnail?: string | null;
+      };
+    }>(url, 12000);
+    const r = payload?.result;
+    const value: LenzoArtistBio | null =
+      r?.biography && r.biography.trim()
+        ? { name: r.name || name, biography: r.biography, genre: r.genre || undefined, thumbnail: r.thumbnail || undefined }
+        : null;
+    bioMemo.set(key, { value, expires: Date.now() + 30 * 60 * 1000 });
+    return value;
+  } catch {
+    // Do not memo failures — the next view retries (the API may have been cold).
+    return null;
+  }
+}
+
+/* ============================================================
+   PLAYLIST IMPORT — lenzo /api/music/playlist (direct web-player
+   API on their side: real title/owner, up to 200 tracks)
+   ============================================================ */
+
+export interface LenzoPlaylistTrack {
+  tid?: string | null;
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  albumId?: string | null;
+  cover?: string | null;
+  thumbnail?: string | null;
+  duration?: number | string | null;
+  explicit?: boolean | null;
+  spotifyUrl?: string | null;
+}
+
+export interface LenzoPlaylist {
+  title: string;
+  owner: string | null;
+  description: string | null;
+  cover: string | null;
+  tracks: Track[];
+}
+
+/** Import a Spotify playlist with real metadata via the lenzo API. Throws on failure. */
+export async function lenzoPlaylist(url: string): Promise<LenzoPlaylist> {
+  const pid = extractSpotifyPlaylistId(url);
+  const res = await fetchJson<{ result?: { title?: string | null; owner?: string | null; description?: string | null; cover?: string | boolean | null; tracks?: LenzoPlaylistTrack[] | null } }>(
+    `${LENZO_API_BASE}/api/music/playlist?url=${encodeURIComponent(`https://open.spotify.com/playlist/${pid}`)}`,
+    30000,
+  );
+  const r = res?.result;
+  const rows = r?.tracks ?? [];
+  if (!r || rows.length === 0) throw new Error("lenzo playlist: no tracks");
+
+  const tracks: Track[] = rows
+    .filter((row) => row && row.tid && row.title)
+    .map((row) => {
+      const tid = String(row.tid);
+      return {
+        id: `tr_sp_${tid}`,
+        title: String(row.title),
+        artist: row.artist || "Unknown artist",
+        album: row.album || undefined,
+        albumId: row.albumId || undefined,
+        duration: parseDuration(row.duration),
+        artwork: row.cover || row.thumbnail || "",
+        source: "spotify",
+        url: row.spotifyUrl || `https://open.spotify.com/track/${tid}`,
+        providerId: tid,
+        explicit: Boolean(row.explicit) || undefined,
+      } satisfies Track;
+    });
+  if (!tracks.length) throw new Error("lenzo playlist: no usable tracks");
+
+  return {
+    title: r.title || "Imported playlist",
+    owner: typeof r.owner === "string" && r.owner ? r.owner : null,
+    description: typeof r.description === "string" && r.description ? r.description : null,
+    cover: typeof r.cover === "string" && r.cover ? r.cover : null,
+    tracks,
+  };
+}
+
+/** Bare playlist id from any Spotify playlist URL/URI/id (lenzo needs a URL). */
+export function extractSpotifyPlaylistId(url: string): string {
+  const match = url.trim().match(/(?:playlist[/:])([A-Za-z0-9]{22})/) ?? url.trim().match(/^([A-Za-z0-9]{22})$/);
+  if (!match) throw new Error(`No playlist ID found in: ${url}`);
+  return match[1];
+}
 /** Best-effort Spotify URL for a track (lenzo stream needs one). */
 export function spotifyUrlForTrack(track: Track): string | null {
   if (track.url && /^https:\/\/open\.spotify\.com\/(intl-[a-z]+\/)?track\//.test(track.url)) return track.url;

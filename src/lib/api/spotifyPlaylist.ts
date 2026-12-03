@@ -1,4 +1,5 @@
 import type { Track } from "@/types";
+import { lenzoPlaylist } from "@/lib/api/lenzoApi";
 
 /* ============================================================
    SPOTIFY PLAYLIST IMPORTER
@@ -35,7 +36,7 @@ export interface SpotifyImport {
   name: string;
   owner: string | null;
   description: string | null;
-  source: "pathfinder";
+  source: "pathfinder" | "lenzo";
   tracks: Track[];
 }
 
@@ -271,11 +272,31 @@ async function fetchViaPathfinder(pid: string): Promise<SpotifyImport> {
 }
 
 /**
- * Import a public Spotify playlist. One whole-flow retry on transient
- * failures; permanent failures (not-found etc.) fail immediately with a
- * clear message.
+ * Import a public Spotify playlist. Lenzo API first (direct web-player
+ * API on their host — real title/owner, ~1-2s warm, 200-track cap); the
+ * local pathfinder flow is the fallback for when lenzo is down or cold.
+ * Permanent failures (not-found etc.) fail immediately with a clear
+ * message; transient failures get one whole-flow retry.
  */
 export async function importSpotifyPlaylist(url: string): Promise<SpotifyImport> {
+  // 1) Lenzo API — primary.
+  try {
+    const viaLenzo = await lenzoPlaylist(url);
+    return {
+      name: viaLenzo.title,
+      owner: viaLenzo.owner,
+      description: viaLenzo.description,
+      source: "lenzo",
+      tracks: viaLenzo.tracks,
+    };
+  } catch (lenzoErr) {
+    // A lenzo "no playlist id / not found" verdict mirrors the pathfinder's
+    // permanent case only when both agree — keep the retry logic simple:
+    // fall through to pathfinder, which still produces the precise error.
+    void lenzoErr;
+  }
+
+  // 2) Local pathfinder flow — fallback.
   const pid = extractPlaylistId(url);
   let lastError: unknown = null;
 

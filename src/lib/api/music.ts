@@ -4,7 +4,7 @@ import { ApiError, callUpstream } from "@/lib/api/client";
 import { backupResolve, backupSearchTracks } from "@/lib/api/backup";
 import { decorateWithItunesReleases } from "@/lib/api/itunes";
 import { deezerSearchTitles } from "@/lib/api/deezer";
-import { lenzoSearch, resolveViaLenzo } from "@/lib/api/lenzoApi";
+import { lenzoLyrics, lenzoSearch, resolveViaLenzo } from "@/lib/api/lenzoApi";
 import {
   albumsFromTracks,
   isSoundCloudSet,
@@ -1431,6 +1431,17 @@ export async function fetchLyrics(title: string, artist: string, durationSec?: n
   const q = `${title}|${artist}`.trim().toLowerCase();
 
   return cached(`lyrics:${q}`, 60 * 60 * 1000, async () => {
+    // Lenzo API first — same LRCLIB source but through their server
+    // (a different IP, so our requests aren't the ones rate-limited).
+    try {
+      const viaLenzo = await lenzoLyrics(title, artist);
+      if (viaLenzo.synced || viaLenzo.plain) {
+        return { synced: viaLenzo.synced, plain: viaLenzo.plain, source: "lrclib" };
+      }
+    } catch {
+      // Lenzo cold/unavailable — direct LRCLIB below.
+    }
+
     const lrclib = await lookupLrclib(title, artist, durationSec);
     if (lrclib.synced || lrclib.plain) return lrclib;
 
