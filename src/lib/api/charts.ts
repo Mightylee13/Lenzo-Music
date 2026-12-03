@@ -233,11 +233,21 @@ export async function chartPlaylistById(id: string): Promise<Playlist | null> {
     return null;
   };
 
+  const previous = chartCache.get(id);
   const job = build()
     .then((playlist) => {
-      chartCache.set(id, { at: Date.now(), playlist });
-      return playlist;
+      if (playlist || !previous?.playlist) {
+        chartCache.set(id, { at: Date.now(), playlist });
+        return playlist;
+      }
+      // The source is answering empty (Apple's RSS does this some days).
+      // Serving nothing wipes the shelf off the home page and breaks
+      // playlist links until it recovers — keep the last good chart, but
+      // re-check the source again after EMPTY_TTL, not a full fresh TTL.
+      chartCache.set(id, { at: Date.now() - FRESH_TTL + EMPTY_TTL, playlist: previous.playlist });
+      return previous.playlist;
     })
+    .catch(() => previous?.playlist ?? null)
     .finally(() => {
       chartInflight.delete(id);
     });
