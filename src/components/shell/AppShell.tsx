@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { usePathname } from "next/navigation";
 import { PanelRightClose, PanelRightOpen } from "lucide-react";
 import AudioEngine from "@/components/shell/AudioEngine";
 import Sidebar from "@/components/shell/Sidebar";
@@ -21,10 +22,20 @@ import { useUi } from "@/lib/store/ui";
 export default function AppShell({ children }: { children: React.ReactNode }) {
   const bootstrap = useSession((s) => s.bootstrap);
   const ready = useSession((s) => s.ready);
+  const pathname = usePathname();
+  const mainRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  // Pages open at the top (Next only resets window scroll, not our
+  // overflow container) and with a short fade-in.
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [pathname]);
+
+  useLinkWarmup();
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-bg">
@@ -36,10 +47,11 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         {/* Main column */}
         <div className="relative flex min-w-0 flex-1 flex-col">
           {/* Scroll container */}
-          <main className="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
+          <main ref={mainRef} className="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
             {/* Top padding includes the iPhone status-bar (clock) area in
-                standalone PWA mode — otherwise controls hide under it. */}
-            <div className="mx-auto w-full max-w-[1400px] px-4 pb-40 pt-[calc(1rem+env(safe-area-inset-top))] md:px-6 md:pb-8 md:pt-6">{children}</div>
+                standalone PWA mode — otherwise controls hide under it.
+                Keyed by route so the fade-in replays on every navigation. */}
+            <div key={pathname} className="animate-fade-in mx-auto w-full max-w-[1400px] px-4 pb-40 pt-[calc(1rem+env(safe-area-inset-top))] md:px-6 md:pb-8 md:pt-6">{children}</div>
           </main>
 
           {/* Desktop right-panel toggle floats at the panel edge */}
@@ -64,6 +76,36 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 function SidebarBridge() {
   const collapsed = useUi((s) => s.sidebarCollapsed);
   return <Sidebar collapsed={collapsed} />;
+}
+
+/**
+ * Warms artist/album data on touch/hover, before the tap commits. The
+ * payloads are cached server-side for 5 minutes, so this request usually
+ * IS the navigation's data fetch — the page that opens renders from a hot
+ * cache instead of waiting a full lenzo+engine round-trip on mobile data.
+ */
+function useLinkWarmup() {
+  useEffect(() => {
+    let last = "";
+    const warm = (target: EventTarget | null) => {
+      const a = (target as HTMLElement | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+      const href = a?.getAttribute("href") ?? "";
+      const m = /^\/(artists|albums)\/([^/?#]+)/.exec(href);
+      if (!m) return;
+      const api = `/api/music/${m[1] === "artists" ? "artist" : "album"}/${m[2]}`;
+      if (api === last) return;
+      last = api;
+      void fetch(api, { priority: "low" } as RequestInit).catch(() => undefined);
+    };
+    const onTouch = (e: TouchEvent) => warm(e.target);
+    const onMouse = (e: MouseEvent) => warm(e.target);
+    window.addEventListener("touchstart", onTouch, { passive: true });
+    window.addEventListener("mouseover", onMouse, { passive: true });
+    return () => {
+      window.removeEventListener("touchstart", onTouch);
+      window.removeEventListener("mouseover", onMouse);
+    };
+  }, []);
 }
 
 function RightPanelBridge() {

@@ -5,9 +5,13 @@ import { engineYtAudio } from "@/lib/server/spotifyEngine";
 import type { Track } from "@/types";
 
 // The stream proxies a full song through this function for as long as the
-// browser keeps downloading it; the default timeout would cut audio mid-
-// play on slower connections.
-export const maxDuration = 60;
+// browser keeps downloading it. When the function hits its duration cap it
+// is killed mid-response: the element's buffer runs dry a minute or two
+// later and the song stops — on slow connections right around the time the
+// user navigates somewhere (page fetches drain the same thin pipe). 300 s
+// (Vercel Fluid cap on this plan) covers even the slowest full-song
+// streams; the client watchdog re-kicks anything that still dies.
+export const maxDuration = 300;
 
 /* ============================================================
    AUDIO STREAM PROXY

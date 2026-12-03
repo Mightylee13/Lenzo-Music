@@ -86,6 +86,57 @@ function cacheResolved(trackId: string, audio: ResolvedAudio): void {
 /** Seconds before track end at which the next track starts loading. */
 const PRELOAD_AHEAD_SEC = 45;
 
+/**
+ * A stream that dies mid-song (proxy function killed, upstream expired)
+ * usually never fires `error` — the element just sits in `waiting` forever,
+ * which is also why control-center play can seem dead: play() resolves
+ * into silence. The watchdog re-kicks the SAME stream url after 9 s of
+ * silence; the stream route re-resolves dead upstreams server-side, so
+ * playback resumes at the same position instead of the song sitting dead.
+ */
+const STALL_WATCHDOG_MS = 9000;
+const MAX_STREAM_KICKS = 2;
+let stallTimer: ReturnType<typeof setTimeout> | null = null;
+let streamKicks = 0;
+
+function disarmStallWatchdog(): void {
+  if (stallTimer) {
+    clearTimeout(stallTimer);
+    stallTimer = null;
+  }
+}
+
+function armStallWatchdog(el: HTMLAudioElement): void {
+  disarmStallWatchdog();
+  stallTimer = setTimeout(() => {
+    stallTimer = null;
+    const s = usePlayerStore.getState();
+    if (!s.isPlaying || el.paused || el.ended || s.seeking) return;
+    if (streamKicks >= MAX_STREAM_KICKS) return;
+    streamKicks++;
+    kickStream(el, el.currentTime || 0, true);
+  }, STALL_WATCHDOG_MS);
+}
+
+/** Reload the element's current source and resume at `position`. */
+function kickStream(el: HTMLAudioElement, position: number, thenPlay: boolean): void {
+  try {
+    el.load();
+  } catch {
+    return;
+  }
+  const onMeta = () => {
+    el.removeEventListener("loadedmetadata", onMeta);
+    try {
+      if (position > 0) el.currentTime = position;
+    } catch {
+      /* source not seekable — start from the top */
+    }
+    if (thenPlay) void el.play().catch(() => undefined);
+  };
+  el.addEventListener("loadedmetadata", onMeta);
+}
+
 /** Resolve-memo key: per track AND per quality (the bitrate is part of the answer). */
 function memoKey(track: Track): string {
   return `${track.id}:q${getAudioQuality()}`;
@@ -434,12 +485,29 @@ function installMediaSessionHandlers() {
     ["nexttrack", () => st().next()],
     ["play", () => {
       if (!audio) return;
-      // If the page was suspended, the element may need its current
-      // source re-kicked; play() on a healthy element just resumes.
-      void audio.play().catch(() => {
-        const track = usePlayerStore.getState().current;
-        if (track) void startTrack(track, usePlayerStore.getState().queue, usePlayerStore.getState().index, audio?.currentTime ?? 0);
-      });
+      const el = audio;
+      if (!el.currentSrc || el.readyState >= 3) {
+        // Healthy element (or mid source-swap): a plain resume is instant.
+        void el.play().catch(() => {
+          if (el.currentSrc) kickStream(el, el.currentTime || 0, true);
+        });
+        return;
+      }
+      // The element is stalled or empty — most often the stream died while
+      // the page was backgrounded. A plain play() here RESOLVES into
+      // silence, so the control-center button looks dead. Re-kick the same
+      // stream url: the route re-resolves dead upstreams server-side, so
+      // no client resolve round-trip is needed (iOS only keeps a woken
+      // page alive for a few seconds).
+      kickStream(el, el.currentTime || 0, true);
+      // If the re-kick produces nothing either, fall back to a full
+      // re-resolve once the page has had time to run it.
+      setTimeout(() => {
+        const a = audio;
+        if (!a || (!a.paused && a.readyState >= 2)) return;
+        const s = usePlayerStore.getState();
+        if (s.current) void startTrack(s.current, s.queue, s.index, a.currentTime || 0);
+      }, 6000);
     }],
     ["pause", () => audio?.pause()],
     ["seekto", (details) => {
@@ -482,6 +550,9 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
   const token = ++resolveToken;
   const store = usePlayerStore.getState();
   dropPreload();
+  // A fresh track gets a fresh kick budget (each track may need up to two
+  // stream re-kicks before we surface an error).
+  streamKicks = 0;
   // The user's pick has top priority on the converter wire — kill any
   // background prefetch so it can't queue ahead of this resolution.
   abortPrefetches();
@@ -679,8 +750,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       void maybePreloadNext();
     });
 
-    el.addEventListener("waiting", () => set({ status: "resolving" }));
+    el.addEventListener("waiting", () => {
+      set({ status: "resolving" });
+      armStallWatchdog(el);
+    });
+    el.addEventListener("stalled", () => armStallWatchdog(el));
     el.addEventListener("playing", () => {
+      disarmStallWatchdog();
       failureStreak = 0;
       const id = usePlayerStore.getState().current?.id;
       if (id) markPlayable(id);
