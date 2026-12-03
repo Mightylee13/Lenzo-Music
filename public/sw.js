@@ -40,6 +40,9 @@ self.addEventListener("activate", (event) => {
 
 /* ---------------- helpers: audio cache ---------------- */
 
+/** One background full-file store per track at a time (seeks re-enter here). */
+const storeInflight = new Map();
+
 function isStreamRequest(url) {
   return (
     url.pathname === "/api/music/stream" &&
@@ -169,18 +172,36 @@ self.addEventListener("fetch", (event) => {
         const cached = await sliceCached(cache, key, req);
         if (cached) return cached;
 
-        // Live pass-through for the player, plus a background store
-        // of the full file (the player's request may be ranged).
-        const storeFull = fetch(url.toString(), { cache: "no-store" })
-          .then(async (full) => {
-            if (!full.ok) return;
-            await cache.put(key, full.clone());
-            await evictAudioIfNeeded();
-          })
-          .catch(() => {});
-
+        // THE PLAYER GETS ITS STREAM IMMEDIATELY — ranged requests get a
+        // real 206 from upstream, so playback starts on the first bytes
+        // and seeking never waits for the file. (This handler used to
+        // await the cache write before responding, which stalled every
+        // first play until the ENTIRE song had downloaded.)
         const live = fetch(req).catch(() => fetch(url.toString()));
-        return Promise.all([live, storeFull]).then(([res]) => res);
+
+        // Background store of the full file: the player's request may be
+        // ranged and 206 responses can't go into the Cache API, so the
+        // device copy comes from a separate range-less fetch. It runs in
+        // parallel and is NOT awaited by the player's response — one
+        // store per track at a time, so seeks during a download don't
+        // stack up extra downloads.
+        let store = storeInflight.get(key);
+        if (!store) {
+          const job = fetch(url.toString(), { cache: "no-store" })
+            .then(async (full) => {
+              if (full.ok) {
+                await cache.put(key, full);
+                await evictAudioIfNeeded();
+              }
+            })
+            .finally(() => storeInflight.delete(key))
+            .catch(() => {});
+          storeInflight.set(key, job);
+          store = job;
+        }
+        event.waitUntil(store);
+
+        return live;
       })()
     );
     return;
