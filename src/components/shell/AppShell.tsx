@@ -87,14 +87,16 @@ function SidebarBridge() {
 function useLinkWarmup() {
   useEffect(() => {
     let last = "";
+    let lastAt = 0;
     const warm = (target: EventTarget | null) => {
       const a = (target as HTMLElement | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
       const href = a?.getAttribute("href") ?? "";
       const m = /^\/(artists|albums)\/([^/?#]+)/.exec(href);
       if (!m) return;
       const api = `/api/music/${m[1] === "artists" ? "artist" : "album"}/${m[2]}`;
-      if (api === last) return;
+      if (api === last && Date.now() - lastAt < 120_000) return; // server cache is 5min; re-warm after 2
       last = api;
+      lastAt = Date.now();
       void fetch(api, { priority: "low" } as RequestInit).catch(() => undefined);
     };
     const onTouch = (e: TouchEvent) => warm(e.target);

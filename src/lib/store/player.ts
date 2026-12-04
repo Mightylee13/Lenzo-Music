@@ -84,7 +84,7 @@ function cacheResolved(trackId: string, audio: ResolvedAudio): void {
 }
 
 /** Seconds before track end at which the next track starts loading. */
-const PRELOAD_AHEAD_SEC = 45;
+const PRELOAD_AHEAD_SEC = 75;
 
 /**
  * A stream that dies mid-song (proxy function killed, upstream expired,
@@ -216,7 +216,7 @@ function dropPreload() {
 }
 
 /**
- * Warm the next track ~20s before the current one ends: resolve it and
+ * Warm the next track well before the current one ends (~75s out): resolve it and
  * pull the full audio through the proxy so the service worker stores the
  * bytes on the device under the track's cache key — switching tracks then
  * starts from the local copy instantly. Works with shuffle because it
@@ -253,8 +253,13 @@ async function maybePreloadNext(): Promise<void> {
     preloadAbort = ctrl;
     // The SW intercepts range-less stream requests and persists the full
     // file itself; cancelling our body just frees memory — its own store
-    // keeps running independently (same pattern as cacheTrackAudio).
-    const res = await fetch(src, { signal: ctrl.signal, cache: "no-store" });
+    // keeps running independently (the SW fetches range-less requests
+    // decoupled from this page's abort signal). ?pre=1 marks this as the
+    // next-track preload: the SW yields to the live stream for a shorter
+    // beat and keys the device cache on tid+q only, so the tag never
+    // forks the cache.
+    const preloadSrc = src.startsWith("/api/music/stream") ? `${src}&pre=1` : src;
+    const res = await fetch(preloadSrc, { signal: ctrl.signal, cache: "no-store" });
     void res.body?.cancel().catch(() => undefined);
   } catch {
     preloadKey = null; // unresolvable — let the normal skip path handle it

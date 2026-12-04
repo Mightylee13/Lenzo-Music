@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect } from "react";
-import FullPlayer from "@/components/shell/FullPlayer";
 import { usePlayerStore } from "@/lib/store/player";
 import { EmptyState } from "@/components/ui/skeletons";
 
@@ -12,7 +11,6 @@ export default function NowPlayingPage() {
 
   return (
     <div className="min-h-[calc(100vh-11rem)] animate-fade-in">
-      <FullPlayer />
       <NowPlayingFallback />
     </div>
   );

@@ -274,16 +274,26 @@ self.addEventListener("fetch", (event) => {
         // first play until the ENTIRE song had downloaded.)
         const rangeHeader = req.headers.get("range");
 
-        // A range-less full-file copy while a song streams (the 15s
-        // post-song cache warm, the download button) waits a few seconds
-        // so the live stream keeps first claim on the pipe.
+        // A range-less full-file copy while a song streams (the next-track
+        // preload, the 15s post-song cache warm, the download button)
+        // waits a beat so the live stream keeps first claim on the pipe.
+        // The next-track preload (?pre=1) waits less: it races the end of
+        // the current song, and every second of delay makes the next
+        // track "load" when it kicks in.
+        const isPreload = new URLSearchParams(url.search).get("pre") === "1";
         if (!rangeHeader && rangedAudioInFlight > 0) {
-          await new Promise((resolve) => setTimeout(resolve, 4000));
+          await new Promise((resolve) => setTimeout(resolve, isPreload ? 1200 : 4000));
         }
 
         audioBytesInFlight++;
         if (rangeHeader) rangedAudioInFlight++;
-        const live = fetch(req)
+        // Range-less fetches run DECOUPLED from the page's abort signal:
+        // when a song ends and the player swaps tracks it aborts its
+        // in-flight preload fetch — a signal-coupled fetch would abort the
+        // device-cache store with it, and the next track would kick in
+        // uncached and "load". Ranged element requests stay coupled so a
+        // skipped track really stops downloading.
+        const live = (rangeHeader ? fetch(req) : fetch(req.url, { headers: req.headers }))
           .catch(() => fetch(url.toString()))
           .finally(() => {
             audioBytesInFlight--;
