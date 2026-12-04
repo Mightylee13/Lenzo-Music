@@ -184,7 +184,14 @@ export default function ArtistPage() {
         />
       )}
 
-      {data?.pick?.title && <ArtistPick pick={data.pick} artistName={artist.name} artistImage={artist.image} />}
+      {data?.pick?.title && (
+        <ArtistPick
+          pick={data.pick}
+          artistName={artist.name}
+          artistImage={artist.image}
+          latestTitle={data.latestRelease?.title}
+        />
+      )}
 
       {albums.length > 0 && <Discography albums={albums} />}
 

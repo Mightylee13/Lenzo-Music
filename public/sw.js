@@ -166,8 +166,12 @@ async function cacheMatchNav(cache, key) {
  * Network-first over a NORMALIZED cache key: `_rsc` values and router
  * headers change on every navigation, so responses are stored (and
  * matched) by path only — offline navigations actually hit the cache.
+ * RSC requests never get the "/" app-shell fallback: the router would
+ * parse a foreign flight payload and force a full page reload — the
+ * reload that used to kill a playing song. A miss rethrows instead, and
+ * Next.js handles the failed prefetch itself.
  */
-async function networkFirst(req, key) {
+async function networkFirst(req, key, noShellFallback) {
   const cache = await caches.open(NAV_CACHE);
   try {
     const res = await fetch(req);
@@ -178,6 +182,7 @@ async function networkFirst(req, key) {
   } catch (err) {
     const cached = await cacheMatchNav(cache, key);
     if (cached) return cached;
+    if (noShellFallback) throw err;
     // Unknown route offline: serve the cached app shell — the client
     // router renders the page from it.
     const shell = await cacheMatchNav(cache, "/");
@@ -364,6 +369,6 @@ self.addEventListener("fetch", (event) => {
   const isNavigation = req.mode === "navigate";
   const isRsc = !isNavigation && (url.searchParams.has("_rsc") || req.headers.get("RSC") === "1");
   if (isNavigation || isRsc) {
-    event.respondWith(networkFirst(req, navKey(url, isRsc)));
+    event.respondWith(networkFirst(req, navKey(url, isRsc), isRsc));
   }
 });

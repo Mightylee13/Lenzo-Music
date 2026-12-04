@@ -23,17 +23,24 @@ interface ArtistHeroProps {
   onShuffle: () => void;
 }
 
+/* Scroll-progress windows for the collapsing header. */
+const MORPH_START_PX = 240; // distance (name → bar top) where the morph begins
+const MORPH_END_PX = 10; // distance where the name sits pinned in the bar
+const PHOTO_FADE_FROM = 0.5; // the hero photo dissolves over the second half
+
 /**
  * Full-bleed artist hero, Spotify-style: photo, name + verified badge over
  * the gradient, listener count under the photo, then the control row —
  * latest-release shortcut, Follow, options on the left; shuffle and the
  * round play button on the right.
  *
- * Collapsing header: a viewport-fixed compact bar (back button + small
- * artist name) sits over the photo, transparent at rest. As the big name
- * scrolls under the bar it cross-fades into the compact title and the bar
- * gains its solid background — driven purely by scroll position, so it
- * reverses smoothly and the two titles are never fully visible together.
+ * Collapsing header: as the page scrolls, the artist name itself travels
+ * up and shrinks into the compact bar (translate + scale toward the bar's
+ * centre, so it "lands" as the small title), the verified badge and the
+ * hero photo dissolve away, and the bar gains its solid background. Every
+ * frame is computed from live rects, so scrolling back reverses the whole
+ * thing smoothly and the two titles meet at the same spot — no jumps, no
+ * duplicated text.
  */
 export default function ArtistHero({ artist, monthlyListeners, followers, latest, trackCount, onPlay, onShuffle }: ArtistHeroProps) {
   const router = useRouter();
@@ -45,8 +52,11 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
 
   const barRef = useRef<HTMLDivElement | null>(null);
   const titleRef = useRef<HTMLSpanElement | null>(null);
-  const nameRef = useRef<HTMLDivElement | null>(null);
+  const nameTextRef = useRef<HTMLSpanElement | null>(null);
+  const verifiedRef = useRef<HTMLParagraphElement | null>(null);
   const photoRef = useRef<HTMLDivElement | null>(null);
+  const photoFadeRef = useRef<HTMLDivElement | null>(null);
+  const scrimFadeRef = useRef<HTMLDivElement | null>(null);
 
   // Scroll-driven collapse. The app scrolls inside <main> (not the window),
   // so the listener goes on the scroll container found from the photo.
@@ -55,34 +65,69 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
     const scroller = photoRef.current?.closest("main");
     if (!scroller) return;
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    let raf = 0;
     const clamp01 = (x: number) => Math.min(1, Math.max(0, x));
+    // End scale: whatever the h1's font size is, the name lands ~15px —
+    // the compact title's size — on every breakpoint.
+    let scaleEnd = 0.42;
+    const measure = () => {
+      const el = nameTextRef.current;
+      if (el) {
+        const fontSize = parseFloat(getComputedStyle(el).fontSize);
+        if (Number.isFinite(fontSize) && fontSize > 0) scaleEnd = Math.min(1, 15 / fontSize);
+      }
+    };
+    measure();
+    let raf = 0;
     const update = () => {
       raf = 0;
       const bar = barRef.current;
-      const name = nameRef.current;
+      const nameText = nameTextRef.current;
       const title = titleRef.current;
-      if (!bar || !name || !title) return;
-      // d > 0 while the big name is sliding under the compact bar.
-      const d = bar.getBoundingClientRect().bottom - name.getBoundingClientRect().top;
-      const nameOut = clamp01(d / 56); // big name is gone first…
-      const titleIn = clamp01((d - 10) / 52); // …then the compact title lands
-      const barIn = clamp01((d - 6) / 64); // solid bg completes as the photo clears
-      name.style.opacity = String(1 - nameOut);
-      title.style.opacity = String(titleIn);
-      if (!reduceMotion) title.style.transform = `translate(-50%, calc(-50% + ${((1 - titleIn) * 8).toFixed(2)}px))`;
+      if (!bar || !nameText || !title) return;
+      const barRect = bar.getBoundingClientRect();
+      const nameRect = nameText.getBoundingClientRect();
+      // p: 0 → name at rest on the photo; 1 → name pinned in the bar.
+      const p = clamp01((MORPH_START_PX - (nameRect.top - barRect.top)) / (MORPH_START_PX - MORPH_END_PX));
+
       const bg = bar.firstElementChild as HTMLElement | null;
-      if (bg) bg.style.opacity = String(barIn);
+      if (bg) bg.style.opacity = String(clamp01((p - 0.55) / 0.4));
+      if (verifiedRef.current) verifiedRef.current.style.opacity = String(1 - clamp01(p / 0.35));
+      if (photoFadeRef.current) photoFadeRef.current.style.opacity = String(1 - clamp01((p - PHOTO_FADE_FROM) / (1 - PHOTO_FADE_FROM)));
+      if (scrimFadeRef.current) scrimFadeRef.current.style.opacity = String(1 - clamp01((p - PHOTO_FADE_FROM) / (1 - PHOTO_FADE_FROM)));
+
+      if (reduceMotion) {
+        // No travel: fade the big name under the bar while the compact
+        // title fades in, exactly as before.
+        nameText.style.transform = "";
+        nameText.style.opacity = String(1 - clamp01(p / 0.3));
+        title.style.opacity = String(clamp01((p - 0.2) / 0.5));
+        title.style.transform = "";
+        return;
+      }
+
+      // Travel the name to the bar's centre while shrinking it.
+      const targetX = barRect.left + barRect.width / 2 - (nameRect.left + nameRect.width / 2);
+      const targetY = barRect.top + barRect.height / 2 - (nameRect.top + nameRect.height / 2);
+      const scale = 1 - (1 - scaleEnd) * p;
+      nameText.style.opacity = "1";
+      nameText.style.transform = `translate(${(targetX * p).toFixed(2)}px, ${(targetY * p).toFixed(2)}px) scale(${scale.toFixed(4)})`;
+      // The compact title only takes over once the name has landed.
+      title.style.opacity = String(clamp01((p - 0.75) / 0.25));
+      title.style.transform = `translate(-50%, calc(-50% + ${((1 - clamp01((p - 0.75) / 0.25)) * 6).toFixed(2)}px))`;
     };
     const onScroll = () => {
       if (!raf) raf = requestAnimationFrame(update);
     };
+    const onResize = () => {
+      measure();
+      onScroll();
+    };
     scroller.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onScroll);
+    window.addEventListener("resize", onResize);
     update();
     return () => {
       scroller.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onScroll);
+      window.removeEventListener("resize", onResize);
       if (raf) cancelAnimationFrame(raf);
     };
   }, []);
@@ -138,22 +183,32 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
 
       <header className="relative -mx-4 -mt-4 md:-mx-6 md:-mt-6">
         <div ref={photoRef} className="relative">
-          <Artwork
-            src={artist.image}
-            seed={artist.id}
-            label={artist.name}
-            alt={artist.name}
-            className="aspect-square w-full object-cover md:aspect-[21/9]"
-            loading="eager"
-          />
-          <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-transparent to-black/45" />
-          <div className="absolute inset-x-0 bottom-0 h-2/3 bg-gradient-to-t from-bg via-bg/70 to-transparent" />
+          {/* Photo + gradients fade out together during the collapse; the
+              morphing name is a sibling so it stays fully visible. */}
+          <div ref={photoFadeRef}>
+            <Artwork
+              src={artist.image}
+              seed={artist.id}
+              label={artist.name}
+              alt={artist.name}
+              className="aspect-square w-full object-cover md:aspect-[21/9]"
+              loading="eager"
+            />
+          </div>
+          <div ref={scrimFadeRef} className="absolute inset-0" aria-hidden>
+            <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-transparent to-black/45" />
+            <div className="absolute inset-x-0 bottom-0 h-2/3 bg-gradient-to-t from-bg via-bg/70 to-transparent" />
+          </div>
 
-          {/* Name block rides the photo gradient and fades out under the bar */}
-          <div ref={nameRef} className="absolute inset-x-0 bottom-0 px-4 pb-4 md:px-6 md:pb-6">
-            <h1 className="text-4xl font-extrabold leading-none tracking-tight text-ink drop-shadow-lg md:text-7xl">{artist.name}</h1>
+          {/* Name block rides the photo gradient, then travels into the bar */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 px-4 pb-4 md:px-6 md:pb-6">
+            <h1 className="text-4xl font-extrabold leading-none tracking-tight text-ink drop-shadow-lg md:text-7xl">
+              <span ref={nameTextRef} className="inline-block will-change-transform">
+                {artist.name}
+              </span>
+            </h1>
             {artist.verified && (
-              <p className="mt-2 flex items-center gap-1.5 text-xs font-bold text-cyan drop-shadow">
+              <p ref={verifiedRef} className="mt-2 flex items-center gap-1.5 text-xs font-bold text-cyan drop-shadow">
                 <BadgeCheck className="size-4" /> Verified artist
               </p>
             )}

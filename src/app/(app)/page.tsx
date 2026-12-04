@@ -9,8 +9,10 @@ import { CardSkeleton, ErrorState } from "@/components/ui/skeletons";
 import { useApi } from "@/lib/client/hooks";
 import { greeting } from "@/lib/client/fetcher";
 import { albumTypeLabel } from "@/lib/labels";
+import { spotifyCardHref, spotifyCardTrack, type SpotifyCard } from "@/lib/client/spotifyCards";
 import { useSession } from "@/lib/store/session";
 import { usePlayerStore } from "@/lib/store/player";
+import type { LenzoHomeSection } from "@/lib/api/lenzoApi";
 import type { Album, Artist, Playlist, Track } from "@/types";
 
 /* ============================================================
@@ -40,10 +42,20 @@ interface HomePayload {
   sections: SectionDescriptor[];
   featured: Playlist | null;
 }
+/** Lenzo /api/spotify/home via /api/music/spotify-home. */
+interface LenzoHomeFeed {
+  greeting?: string;
+  note?: string;
+  sections: LenzoHomeSection[];
+}
 
 export default function HomePage() {
   const user = useSession((s) => s.user);
   const shell = useApi<HomePayload>("/api/home");
+  // Spotify's own home feed (trending songs, popular artists, releases…)
+  // — the primary shelves, exactly in Spotify's order. The admin shelves
+  // below stay as fallback content when it is unavailable.
+  const feed = useApi<LenzoHomeFeed>("/api/music/spotify-home");
   const hello = useMemo(greeting, []);
 
   return (
@@ -51,9 +63,9 @@ export default function HomePage() {
       {/* Greeting + quick access — instant, no data needed */}
       <header>
         <h1 className="text-2xl font-extrabold tracking-tight text-ink md:text-4xl">
-          {hello}{user ? `, ${user.username}` : ""}.
+          {feed.data?.greeting ?? hello}{user ? `, ${user.username}` : ""}.
         </h1>
-        <p className="mt-1 text-sm text-muted">Fresh finds and your favourites, in one place.</p>
+        <p className="mt-1 text-sm text-muted">{feed.data?.note ?? "Fresh finds and your favourites, in one place."}</p>
       </header>
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4 md:gap-4">
@@ -62,6 +74,21 @@ export default function HomePage() {
         <QuickTile href="/discover" icon={<Flame className="size-5" />} title="Discover" note="Charts and viral tracks" />
         <QuickTile href="/radio" icon={<Sparkles className="size-5" />} title="Radio" note="Endless stations" />
       </div>
+
+      {/* Spotify home feed — the main shelves */}
+      {feed.data && feed.data.sections.map((section, i) => <SpotifyFeedSection key={`${section.title}-${i}`} section={section} />)}
+      {feed.loading && !feed.data && (
+        <section>
+          <div className="mb-3 h-4 w-40 animate-pulse rounded bg-white/8" />
+          <div className="hide-scrollbar flex gap-3 overflow-x-auto md:gap-4">
+            {[0, 1, 2, 3, 4, 5].map((n) => (
+              <div key={n} className="w-[7.5rem] shrink-0 md:w-[10.5rem]">
+                <CardSkeleton count={1} />
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Hero featured playlist */}
       {shell.data?.featured && <FeaturedHero playlist={shell.data.featured} />}
@@ -80,6 +107,53 @@ export default function HomePage() {
         )
       )}
     </div>
+  );
+}
+
+/* ---------- Spotify home feed ---------- */
+
+/** One shelf of Spotify's home feed, rendered with the same tiles as the
+    rest of home: songs play, artists and releases open their pages, and
+    radio/chart/playlist cards run a real search on their name — nothing
+    dead-ends. */
+function SpotifyFeedSection({ section }: { section: LenzoHomeSection }) {
+  return (
+    <Section title={section.title}>
+      {section.items.slice(0, 20).map((card) => {
+        if (card.type === "track") {
+          const track = spotifyCardTrack(card);
+          return (
+            <Tile key={`${card.type}-${card.id}`}>
+              <MediaCard
+                artwork={card.image ?? ""}
+                seed={card.id}
+                label={card.title}
+                title={card.title}
+                subtitle={card.subtitle ?? ""}
+                badge={card.explicit ? "E" : undefined}
+                onPlay={() => usePlayerStore.getState().playTrack(track, [track])}
+              />
+            </Tile>
+          );
+        }
+        const href = spotifyCardHref(card as SpotifyCard) ?? `/search?q=${encodeURIComponent(card.title)}`;
+        const round = card.type === "artist";
+        return (
+          <Tile key={`${card.type}-${card.id}`}>
+            <MediaCard
+              artwork={card.image ?? ""}
+              seed={card.id}
+              label={card.title}
+              title={card.title}
+              subtitle={card.subtitle ?? (round ? "Artist" : "")}
+              badge={round ? "Artist" : undefined}
+              round={round}
+              href={href}
+            />
+          </Tile>
+        );
+      })}
+    </Section>
   );
 }
 

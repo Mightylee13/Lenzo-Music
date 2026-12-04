@@ -29,11 +29,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     void bootstrap();
   }, [bootstrap]);
 
-  // Pages open at the top (Next only resets window scroll, not our
-  // overflow container) and with a short fade-in.
-  useEffect(() => {
-    mainRef.current?.scrollTo({ top: 0 });
-  }, [pathname]);
+  useScrollRestoration(mainRef, pathname);
 
   useLinkWarmup();
 
@@ -76,6 +72,57 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 function SidebarBridge() {
   const collapsed = useUi((s) => s.sidebarCollapsed);
   return <Sidebar collapsed={collapsed} />;
+}
+
+/**
+ * Scroll restoration for the app's <main> overflow container (Next's own
+ * restoration only covers window scroll). Each path's offset is remembered
+ * when the user leaves it; a popstate (browser back/forward or a Link to
+ * the previous entry) restores it — so artist → album → back lands the
+ * user exactly where they were, without reloading or losing their place.
+ * A forward navigation still opens at the top. Restoration retries for a
+ * beat because the returning page paints from cache and grows to height
+ * asynchronously; it gives up the moment the user scrolls themselves.
+ */
+function useScrollRestoration(mainRef: React.RefObject<HTMLElement | null>, pathname: string) {
+  const memory = useRef(new Map<string, number>());
+  const lastPath = useRef<string | null>(null);
+  const poppedAt = useRef(0);
+
+  useEffect(() => {
+    const onPop = () => {
+      poppedAt.current = Date.now();
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  useEffect(() => {
+    const main = mainRef.current;
+    if (!main) return;
+    const prev = lastPath.current;
+    lastPath.current = pathname;
+    if (prev && prev !== pathname) memory.current.set(prev, main.scrollTop);
+
+    const isBackForward = Date.now() - poppedAt.current < 250;
+    if (!isBackForward || !memory.current.has(pathname)) {
+      main.scrollTo({ top: 0 });
+      return;
+    }
+    const target = memory.current.get(pathname) ?? 0;
+    let attempts = 0;
+    let lastSet = -1;
+    const restore = () => {
+      attempts += 1;
+      if (attempts > 8) return;
+      if (Math.abs(main.scrollTop - target) < 4) return;
+      if (lastSet >= 0 && Math.abs(main.scrollTop - lastSet) > 4) return; // user took over
+      main.scrollTo({ top: target });
+      lastSet = main.scrollTop;
+      setTimeout(restore, 90);
+    };
+    restore();
+  }, [pathname, mainRef]);
 }
 
 /**

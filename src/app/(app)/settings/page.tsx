@@ -147,6 +147,16 @@ export default function SettingsPage() {
       </section>
 
       <section className="rounded-card bg-card p-5">
+        <h2 className="text-sm font-bold text-ink">Your artists</h2>
+        <p className="mt-1 text-xs text-muted">The artists you follow shape your home feed.</p>
+        <div className="mt-4">
+          <Link href="/onboarding/artists" className="rounded-pill border border-hairline px-5 py-2.5 text-xs font-bold text-ink transition hover:bg-white/6">
+            Pick your artists
+          </Link>
+        </div>
+      </section>
+
+      <section className="rounded-card bg-card p-5">
         <h2 className="text-sm font-bold text-ink">Account</h2>
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <Link href="/profile" className="rounded-pill bg-white px-5 py-2.5 text-xs font-bold text-bg hover:bg-white/90">Edit profile</Link>

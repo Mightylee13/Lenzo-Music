@@ -606,3 +606,89 @@ export async function resolveViaLenzo(track: Track, quality = "256"): Promise<Re
     clearTimeout(timer);
   }
 }
+
+/* ============================================================
+   HOME FEED — lenzo /api/spotify/home (v1.17): Spotify's own
+   home arrangement in one call — greeting note plus every
+   section in Spotify's order (Trending songs, Popular artists,
+   Popular albums and singles, Popular radio, Featured Charts),
+   unified cards {type,id,title,subtitle,image,explicit,url}.
+   Cached 1h on their side.
+   ============================================================ */
+
+export interface LenzoHomeCard {
+  type: string;
+  id: string;
+  title: string;
+  subtitle?: string | null;
+  image?: string | null;
+  explicit?: boolean;
+  url?: string | null;
+}
+
+export interface LenzoHomeSection {
+  title: string;
+  items: LenzoHomeCard[];
+}
+
+export interface LenzoHome {
+  greeting?: string;
+  note?: string;
+  sections: LenzoHomeSection[];
+}
+
+/** Spotify's home feed. Null on any failure so callers can fall back. */
+export async function lenzoHome(): Promise<LenzoHome | null> {
+  try {
+    const payload = await fetchJson<{ result?: LenzoHome } & Partial<LenzoHome>>(
+      `${LENZO_API_BASE}/api/spotify/home`,
+      20000,
+    );
+    const r = (payload?.result ?? (payload as unknown)) as LenzoHome;
+    if (!r || !Array.isArray(r.sections) || r.sections.length === 0) return null;
+    return {
+      greeting: r.greeting,
+      note: r.note,
+      sections: r.sections
+        .filter((s) => s && Array.isArray(s.items) && s.items.length > 0)
+        .map((s) => ({ title: String(s.title ?? ""), items: s.items.filter((i) => i && i.id && i.title) })),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/* ============================================================
+   SEARCH SUGGEST — lenzo /api/spotify/search-suggest (v1.15,
+   cleaned up in v1.16): Spotify's own dropdown — the typed
+   query first, then relevance-ordered entity hits (artists with
+   images and real Spotify ids, tracks, albums, playlists…).
+   Cached 10min per query on their side, ~0.5s warm.
+   ============================================================ */
+
+export interface LenzoSuggestion {
+  /** "query" completions + entity types ("artist", "track", "album", …). */
+  type: string;
+  text: string;
+  sub?: string | null;
+  id?: string | null;
+  image?: string | null;
+  url?: string | null;
+}
+
+/** Spotify-style search suggestions. Empty array on any failure. */
+export async function lenzoSearchSuggest(q: string): Promise<LenzoSuggestion[]> {
+  const term = String(q || "").trim();
+  if (term.length < 2) return [];
+  try {
+    const payload = await fetchJson<{ result?: { suggestions?: LenzoSuggestion[] } }>(
+      `${LENZO_API_BASE}/api/spotify/search-suggest?q=${encodeURIComponent(term)}`,
+      10000,
+    );
+    const list = payload?.result?.suggestions;
+    if (!Array.isArray(list)) return [];
+    return list.filter((s) => s && typeof s.text === "string" && s.text.trim()).slice(0, 10);
+  } catch {
+    return [];
+  }
+}

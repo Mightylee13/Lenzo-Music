@@ -22,7 +22,9 @@ function SignupForm() {
         setError(null);
         try {
           await session.register(form.username.trim(), form.email.trim(), form.password);
-          router.push(next);
+          // New accounts pick their artists first — the follows seed the
+          // home feed; the picker then continues to the original target.
+          router.push(`/onboarding/artists?next=${encodeURIComponent(next)}`);
         } catch (err) {
           setError(err instanceof Error ? err.message : "Sign up failed");
         } finally {

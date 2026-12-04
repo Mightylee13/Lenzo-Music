@@ -9,6 +9,8 @@ import { EmptyState, ErrorState, TrackListSkeleton } from "@/components/ui/skele
 import { useApi, useDebounced } from "@/lib/client/hooks";
 import { albumTypeLabel } from "@/lib/labels";
 import { usePlayerStore, prefetchTracks } from "@/lib/store/player";
+import { spotifyCardTrack } from "@/lib/client/spotifyCards";
+import type { LenzoSuggestion } from "@/lib/api/lenzoApi";
 import type { SearchResults, Track } from "@/types";
 
 /* ============================================================
@@ -31,6 +33,21 @@ interface CachedResults {
   data: { results: SearchResults };
   scroll: number;
   at: number;
+}
+
+/* One dropdown row: either a text completion or a real entity (artist /
+   track / album…) straight from the lenzo suggest endpoint. */
+type SuggestRow =
+  | { kind: "query"; key: string; text: string }
+  | { kind: "entity"; key: string; type: string; text: string; sub: string | null; id: string | null; image: string | null };
+
+/** Play a suggested track through the existing player (it resolves itself). */
+function playSuggestTrack(row: Extract<SuggestRow, { kind: "entity" }>) {
+  // Suggest subs are "Song | Zinoleesky"-shaped — the player wants the
+  // bare artist name.
+  const artist = row.sub?.includes("|") ? (row.sub.split("|").pop() ?? "").trim() : row.sub;
+  const track = spotifyCardTrack({ type: row.type, id: row.id ?? row.text, title: row.text, subtitle: artist, image: row.image });
+  usePlayerStore.getState().playTrack(track, [track]);
 }
 
 function readResultsCache(): CachedResults | null {
@@ -96,7 +113,7 @@ function SearchInner() {
     }
   }, [query]);
 
-  const suggest = useApi<{ suggestions: string[] }>(debounced.length >= 2 ? `/api/music/suggest?q=${encodeURIComponent(debounced)}` : null);
+  const suggest = useApi<{ suggestions: LenzoSuggestion[] }>(debounced.length >= 2 ? `/api/music/suggest?q=${encodeURIComponent(debounced)}` : null);
 
   // Debounced navigation keeps /search?q= shareable.
   useEffect(() => {
@@ -168,9 +185,6 @@ function SearchInner() {
   };
 
   const searching = Boolean(debounced.length >= 2 && results.loading);
-  // Never re-render the dropdown while the last keystroke is still in flight:
-  // stale suggestions remain visible until fresh ones arrive.
-  const suggestions = suggest.data?.suggestions?.filter((s) => s.toLowerCase() !== debounced.toLowerCase()) ?? [];
 
   // Instant local suggestions — recent searches that match what's typed,
   // shown while the server suggestion call is in flight.
@@ -182,9 +196,29 @@ function SearchInner() {
     return [...pool].slice(0, 5);
   }, [query, recent]);
 
-  const dropdownItems = Array.from(new Set([...localSuggestions, ...suggestions]))
-    .filter((s) => s.toLowerCase() !== debounced.toLowerCase())
-    .slice(0, 8);
+  // Dropdown = recent matches first, then the server's suggestions (text
+  // completions and real entities — artists with images, tracks, albums).
+  // Never re-rendered while the last keystroke is still in flight: stale
+  // rows stay visible until fresh ones arrive.
+  const dropdownItems = useMemo(() => {
+    const rows: SuggestRow[] = [];
+    const seen = new Set<string>();
+    const q = debounced.toLowerCase();
+    for (const t of localSuggestions) {
+      const k = t.toLowerCase();
+      if (seen.has(k) || k === q) continue;
+      seen.add(k);
+      rows.push({ kind: "query", key: `q:${t}`, text: t });
+    }
+    for (const s of suggest.data?.suggestions ?? []) {
+      const k = (s.text ?? "").toLowerCase();
+      if (!k || seen.has(k) || k === q) continue;
+      seen.add(k);
+      if (s.type === "query") rows.push({ kind: "query", key: `q:${s.text}`, text: s.text });
+      else rows.push({ kind: "entity", key: `${s.type}:${s.id ?? s.text}`, type: s.type, text: s.text, sub: s.sub ?? null, id: s.id ?? null, image: s.image ?? null });
+    }
+    return rows.slice(0, 9);
+  }, [localSuggestions, suggest.data]);
 
   return (
     <div className="flex flex-col gap-6 animate-fade-in">
@@ -235,7 +269,11 @@ function SearchInner() {
         {/* Dropdown: recent matches + server suggestions while typing. */}
         {focused && dropdownItems.length > 0 && (
           <div className="absolute inset-x-4 z-30 mt-2 rounded-2xl border border-white/8 glass-strong p-2 shadow-2xl shadow-black/60 md:inset-x-0 md:mt-1 md:max-w-2xl">
-            {showSuggestions(dropdownItems, query, (s) => commit(s))}
+            <div className="flex flex-col">
+              {dropdownItems.map((row) => (
+                <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} />
+              ))}
+            </div>
           </div>
         )}
       </div>
@@ -277,29 +315,58 @@ function SearchInner() {
 
 /* ---------- pieces ---------- */
 
-function showSuggestions(suggestions: string[], query: string, onPick: (q: string) => void) {
+/** One dropdown row: text completion, or a real entity (artist/track/album). */
+function SuggestRowItem({ row, query, onCommit }: { row: SuggestRow; query: string; onCommit: (q: string) => void }) {
+  const router = useRouter();
+  const playTrack = usePlayerStore((s) => s.playTrack);
+
+  if (row.kind === "query") {
+    // Spotify highlights just the part of the suggestion you typed.
+    const i = query ? row.text.toLowerCase().indexOf(query.toLowerCase()) : -1;
+    return (
+      <button type="button" onClick={() => onCommit(row.text)} className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm hover:bg-white/6">
+        <SearchIcon className="size-4 shrink-0 text-muted" />
+        <span className="truncate text-ink">
+          {i === 0 ? (
+            <>
+              <span className="font-bold underline decoration-ink/40 underline-offset-2">{row.text.slice(0, query.length)}</span>
+              {row.text.slice(query.length)}
+            </>
+          ) : (
+            <span className="font-semibold">{row.text}</span>
+          )}
+        </span>
+      </button>
+    );
+  }
+
+  const open = () => {
+    if (row.type === "artist" && row.id) {
+      router.push(`/artists/${row.id}`);
+      return;
+    }
+    if (row.type === "track" && row.id) {
+      playSuggestTrack(row);
+      return;
+    }
+    onCommit(row.text);
+  };
+
+  const round = row.type === "artist";
   return (
-    <div className="flex flex-col">
-      {suggestions.map((s) => {
-        // Spotify highlights just the part of the suggestion you typed.
-        const i = query ? s.toLowerCase().indexOf(query.toLowerCase()) : -1;
-        return (
-          <button key={s} type="button" onClick={() => onPick(s)} className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm hover:bg-white/6">
-            <SearchIcon className="size-4 shrink-0 text-muted" />
-            <span className="truncate text-ink">
-              {i === 0 ? (
-                <>
-                  <span className="font-bold underline decoration-ink/40 underline-offset-2">{s.slice(0, query.length)}</span>
-                  {s.slice(query.length)}
-                </>
-              ) : (
-                <span className="font-semibold">{s}</span>
-              )}
-            </span>
-          </button>
-        );
-      })}
-    </div>
+    <button type="button" onClick={open} className="flex items-center gap-3 rounded-xl px-3 py-2 text-left text-sm hover:bg-white/6">
+      {row.image ? (
+        <img src={row.image} alt="" className={`size-11 shrink-0 object-cover ${round ? "rounded-full" : "rounded-lg"}`} loading="lazy" />
+      ) : (
+        <span className={`grid size-11 shrink-0 place-items-center bg-white/8 ${round ? "rounded-full" : "rounded-lg"}`}>
+          <SearchIcon className="size-4 text-muted" />
+        </span>
+      )}
+      <span className="min-w-0 flex-1">
+        <span className="block truncate font-bold text-ink">{row.text}</span>
+        {row.sub && <span className="block truncate text-xs text-muted">{row.sub}</span>}
+      </span>
+    </button>
   );
 }
 
