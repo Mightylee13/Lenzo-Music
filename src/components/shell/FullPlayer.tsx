@@ -461,6 +461,7 @@ function Expanded({
 interface ArtistPayload {
   artist: { id: string; name: string; image?: string; source: string } | null;
   tracks: Track[];
+  totalTracks?: number;
   albums: Array<{ id: string; title: string; artwork: string; artist: string; year?: number; type?: string }>;
   related: Array<{ id: string; name: string; image?: string }>;
 }
@@ -473,6 +474,9 @@ function MobileArtistSections({ current }: { current: Track }) {
   const artist = data.data?.artist ?? null;
   const ownTracks = data.data?.tracks ?? [];
   const ownAlbums = data.data?.albums ?? [];
+  // Exact catalogue total from the server's paged walk; falls back to the
+  // loaded page count while the walk is still in flight on a cold artist.
+  const songCount = data.data?.totalTracks ?? ownTracks.length;
 
   if (data.loading) {
     return (
@@ -502,10 +506,10 @@ function MobileArtistSections({ current }: { current: Track }) {
           <div className="min-w-0">
             <p className="truncate text-sm font-extrabold text-ink">{artist?.name ?? artistName}</p>
             <p className="mt-0.5 text-xs text-muted">
-              {ownTracks.length > 0 && `${ownTracks.length} song${ownTracks.length === 1 ? "" : "s"} on Lenzo`}
-              {ownTracks.length > 0 && ownAlbums.length > 0 && " · "}
+              {songCount > 0 && `${songCount} song${songCount === 1 ? "" : "s"} on Lenzo`}
+              {songCount > 0 && ownAlbums.length > 0 && " · "}
               {ownAlbums.length > 0 && `${ownAlbums.length} release${ownAlbums.length === 1 ? "" : "s"}`}
-              {!ownTracks.length && !ownAlbums.length && "Artist in your catalogue"}
+              {!songCount && !ownAlbums.length && "Artist in your catalogue"}
             </p>
           </div>
         </Link>

@@ -173,21 +173,35 @@ async function cacheMatchNav(cache, key) {
  */
 async function networkFirst(req, key, noShellFallback) {
   const cache = await caches.open(NAV_CACHE);
-  try {
-    const res = await fetch(req);
+  const putIfOk = (res) => {
     if (res && res.ok) {
       void cache.put(key, res.clone()).then(() => trimCache(NAV_CACHE, NAV_MAX_ENTRIES));
     }
+  };
+  try {
+    const res = await fetch(req);
+    putIfOk(res);
     return res;
   } catch (err) {
-    const cached = await cacheMatchNav(cache, key);
-    if (cached) return cached;
-    if (noShellFallback) throw err;
-    // Unknown route offline: serve the cached app shell — the client
-    // router renders the page from it.
-    const shell = await cacheMatchNav(cache, "/");
-    if (shell) return shell;
-    throw err;
+    // One quick retry: on flaky mobile networks a big slice of these
+    // failures are transient, and a second failure is what pushes Next
+    // into its MPA fallback (full page reload — the one that kills a
+    // playing song). Half a second costs nothing and halves the rate.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    try {
+      const res = await fetch(req);
+      putIfOk(res);
+      return res;
+    } catch {
+      const cached = await cacheMatchNav(cache, key);
+      if (cached) return cached;
+      if (noShellFallback) throw err;
+      // Unknown route offline: serve the cached app shell — the client
+      // router renders the page from it.
+      const shell = await cacheMatchNav(cache, "/");
+      if (shell) return shell;
+      throw err;
+    }
   }
 }
 
@@ -202,9 +216,14 @@ async function cacheFirst(req, key) {
   return res;
 }
 
-/** Build a stable per-path cache key for navigation/RSC requests. */
+/** Build a stable per-URL cache key for navigation/RSC requests.
+ * Strip ONLY the volatile `_rsc` cache-buster — real query strings
+ * (`/search?q=…`) must keep differentiating their cache entries, both
+ * for navigations and for their RSC counterparts (marked `__rsc__`). */
 function navKey(url, isRsc) {
-  const clean = url.origin + url.pathname + (isRsc ? "?__rsc__" : "");
+  const clean = new URL(url);
+  clean.searchParams.delete("_rsc");
+  if (isRsc) clean.searchParams.set("__rsc__", "1");
   return new Request(clean, { method: "GET" });
 }
 

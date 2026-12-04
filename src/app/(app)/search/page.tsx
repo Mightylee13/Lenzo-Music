@@ -113,7 +113,11 @@ function SearchInner() {
     }
   }, [query]);
 
-  const suggest = useApi<{ suggestions: LenzoSuggestion[] }>(debounced.length >= 2 ? `/api/music/suggest?q=${encodeURIComponent(debounced)}` : null);
+  // Only while the dropdown can actually show — a committed search doesn't
+  // need suggestion traffic competing with the results on a slow pipe.
+  const suggest = useApi<{ suggestions: LenzoSuggestion[] }>(
+    focused && debounced.length >= 2 ? `/api/music/suggest?q=${encodeURIComponent(debounced)}` : null
+  );
 
   // Debounced navigation keeps /search?q= shareable.
   useEffect(() => {
@@ -198,25 +202,34 @@ function SearchInner() {
 
   // Dropdown = recent matches first, then the server's suggestions (text
   // completions and real entities — artists with images, tracks, albums).
+  // One row per idea: an entity with the same text as a query row wins
+  // (case-insensitive), so "Zinoleesky" the artist never appears twice.
   // Never re-rendered while the last keystroke is still in flight: stale
   // rows stay visible until fresh ones arrive.
   const dropdownItems = useMemo(() => {
     const rows: SuggestRow[] = [];
     const seen = new Set<string>();
     const q = debounced.toLowerCase();
-    for (const t of localSuggestions) {
-      const k = t.toLowerCase();
-      if (seen.has(k) || k === q) continue;
-      seen.add(k);
-      rows.push({ kind: "query", key: `q:${t}`, text: t });
-    }
+    // Server entities first — they carry images and real destinations.
     for (const s of suggest.data?.suggestions ?? []) {
       const k = (s.text ?? "").toLowerCase();
-      if (!k || seen.has(k) || k === q) continue;
-      seen.add(k);
-      if (s.type === "query") rows.push({ kind: "query", key: `q:${s.text}`, text: s.text });
-      else rows.push({ kind: "entity", key: `${s.type}:${s.id ?? s.text}`, type: s.type, text: s.text, sub: s.sub ?? null, id: s.id ?? null, image: s.image ?? null });
+      if (!k || k === q) continue;
+      if (s.type !== "query") {
+        const key = `${s.type}:${s.id ?? s.text}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        seen.add(`text:${k}`);
+        rows.push({ kind: "entity", key, type: s.type, text: s.text, sub: s.sub ?? null, id: s.id ?? null, image: s.image ?? null });
+      }
     }
+    const pushQuery = (t: string) => {
+      const k = t.toLowerCase();
+      if (!k || k === q || seen.has(`text:${k}`)) return;
+      seen.add(`text:${k}`);
+      rows.push({ kind: "query", key: `q:${t}`, text: t });
+    };
+    for (const t of localSuggestions) pushQuery(t);
+    for (const s of suggest.data?.suggestions ?? []) if (s.type === "query") pushQuery(s.text);
     return rows.slice(0, 9);
   }, [localSuggestions, suggest.data]);
 

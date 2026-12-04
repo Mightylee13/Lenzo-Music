@@ -58,12 +58,12 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
   const photoFadeRef = useRef<HTMLDivElement | null>(null);
   const scrimFadeRef = useRef<HTMLDivElement | null>(null);
 
-  // Scroll-driven collapse. The app scrolls inside <main> (not the window),
-  // so the listener goes on the scroll container found from the photo.
+  // Scroll-driven collapse. The app normally scrolls inside <main>, but
+  // listen to the window as well — whichever surface actually scrolls
+  // drives the morph, so a wrong guess can never leave the header frozen.
   // Styles are written straight to the nodes inside a rAF — no re-renders.
   useEffect(() => {
-    const scroller = photoRef.current?.closest("main");
-    if (!scroller) return;
+    const scroller = (photoRef.current?.closest("main") as HTMLElement | null) ?? null;
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const clamp01 = (x: number) => Math.min(1, Math.max(0, x));
     // End scale: whatever the h1's font size is, the name lands ~15px —
@@ -122,11 +122,16 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
       measure();
       onScroll();
     };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
+    scroller?.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", onResize);
     update();
+    // Re-measure once the hero image has laid out (sizes shift the name).
+    const settle = setTimeout(onScroll, 400);
     return () => {
-      scroller.removeEventListener("scroll", onScroll);
+      clearTimeout(settle);
+      scroller?.removeEventListener("scroll", onScroll);
+      window.removeEventListener("scroll", onScroll);
       window.removeEventListener("resize", onResize);
       if (raf) cancelAnimationFrame(raf);
     };

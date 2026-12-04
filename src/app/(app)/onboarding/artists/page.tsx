@@ -26,6 +26,13 @@ interface HomeFeed {
   sections: LenzoHomeSection[];
 }
 
+/** The curated board (Nigerian lead) via /api/music/onboarding-artists. */
+interface BoardArtist {
+  id: string;
+  name: string;
+  image: string;
+}
+
 export default function OnboardingArtistsPage() {
   return (
     <Suspense fallback={<TrackListSkeleton count={6} />}>
@@ -39,6 +46,7 @@ function PickerInner() {
   const search = useSearchParams();
   const next = search.get("next") || "/";
   const session = useSession();
+  const board = useApi<{ artists: BoardArtist[] }>("/api/music/onboarding-artists");
   const feed = useApi<HomeFeed>("/api/music/spotify-home");
 
   const [typed, setTyped] = useState("");
@@ -47,13 +55,16 @@ function PickerInner() {
     debounced.length >= 2 ? `/api/music/suggest?q=${encodeURIComponent(debounced)}` : null
   );
 
-  // Popular artists straight from the Spotify home feed's artist shelf.
+  // The curated board first; the Spotify home feed's artist shelf is the
+  // fallback when the board is unavailable.
   const popular = useMemo(() => {
+    if (board.data?.artists?.length) {
+      return board.data.artists.map((a) => ({ id: a.id, title: a.name, image: a.image }));
+    }
     const sections = feed.data?.sections ?? [];
-    const shelf =
-      sections.find((s) => s.items.some((i) => i.type === "artist")) ?? null;
+    const shelf = sections.find((s) => s.items.some((i) => i.type === "artist")) ?? null;
     return (shelf?.items ?? []).filter((i) => i.type === "artist");
-  }, [feed.data]);
+  }, [board.data, feed.data]);
 
   // Artist hits from the suggest endpoint — for anyone not in the grid.
   const searched = useMemo(
@@ -143,8 +154,9 @@ function PickerInner() {
         </section>
       ) : (
         <section>
-          <h2 className="mb-3 text-sm font-bold text-ink">Popular</h2>
-          {feed.loading && !feed.data ? (
+          <h2 className="mb-1 text-sm font-bold text-ink">Popular</h2>
+          <p className="mb-3 text-[11px] text-muted">Nigerian artists first — tap to follow, tap again to drop.</p>
+          {((board.loading && !board.data) || (feed.loading && !feed.data && !board.data)) ? (
             <div className="grid grid-cols-3 gap-3 md:grid-cols-5 md:gap-4">
               {Array.from({ length: 12 }).map((_, i) => (
                 <div key={i} className="skeleton aspect-square rounded-full" />
@@ -174,7 +186,7 @@ function PickerInner() {
                   </button>
                 );
               })}
-              {!feed.loading && popular.length === 0 && (
+              {!board.loading && !feed.loading && popular.length === 0 && (
                 <p className="col-span-full py-6 text-center text-sm text-muted">Popular artists are unavailable right now — search above instead.</p>
               )}
             </div>

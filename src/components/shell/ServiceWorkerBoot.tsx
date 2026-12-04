@@ -54,8 +54,19 @@ export default function ServiceWorkerBoot() {
       }
     });
 
+    // iOS PWA resume: a resumed instance can come back running an old
+    // bundle with a worker already waiting. Re-check on every return to
+    // the foreground (and when the tab regains focus) — never mid-song.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") setTimeout(promoteIfIdle, 800);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+
     return () => {
       unsub();
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
       registration?.removeEventListener?.("updatefound", promoteIfIdle);
     };
   }, []);

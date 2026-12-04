@@ -51,6 +51,7 @@ interface LenzoHomeFeed {
 
 export default function HomePage() {
   const user = useSession((s) => s.user);
+  const followedArtists = useSession((s) => s.library.followedArtists);
   const shell = useApi<HomePayload>("/api/home");
   // Spotify's own home feed (trending songs, popular artists, releases…)
   // — the primary shelves, exactly in Spotify's order. The admin shelves
@@ -75,7 +76,30 @@ export default function HomePage() {
         <QuickTile href="/radio" icon={<Sparkles className="size-5" />} title="Radio" note="Endless stations" />
       </div>
 
-      {/* Spotify home feed — the main shelves */}
+      {/* The artists the user picked on signup / in Settings — their
+          choices are what personalise the feed, so they lead the page. */}
+      {user && followedArtists.length > 0 && (
+        <Section title="Your artists">
+          {followedArtists.slice(0, 14).map((ar) => (
+            <Tile key={ar.id}>
+              <MediaCard
+                artwork={ar.image}
+                seed={ar.id}
+                label={ar.name}
+                title={ar.name}
+                subtitle="Artist"
+                badge="Artist"
+                round
+                href={`/artists/${ar.id}`}
+              />
+            </Tile>
+          ))}
+        </Section>
+      )}
+
+      {/* Spotify home feed — the main shelves. When it is up, it IS the
+          home page; the admin shelves below only appear as a fallback so
+          the page never shows two competing feeds. */}
       {feed.data && feed.data.sections.map((section, i) => <SpotifyFeedSection key={`${section.title}-${i}`} section={section} />)}
       {feed.loading && !feed.data && (
         <section>
@@ -90,22 +114,25 @@ export default function HomePage() {
         </section>
       )}
 
-      {/* Hero featured playlist */}
-      {shell.data?.featured && <FeaturedHero playlist={shell.data.featured} />}
+      {/* Hero featured playlist — fallback content only (the Spotify feed
+          replaces it; showing both made the page clash) */}
+      {!feed.data && shell.data?.featured && <FeaturedHero playlist={shell.data.featured} />}
 
       {/* Whole-feed failure — cached shelves may still show above */}
       {shell.error && !shell.data && (
         <ErrorState message={`Home failed to load — ${shell.error}`} onRetry={shell.reload} />
       )}
 
-      {/* Sections, in admin order, each loading independently */}
-      {shell.data?.sections.map((descriptor) =>
-        descriptor.payload ? (
-          <HomeSection key={descriptor.id} payload={descriptor.payload} />
-        ) : (
-          <RemoteSection key={descriptor.id} id={descriptor.id} title={descriptor.title} />
-        )
-      )}
+      {/* Admin sections — in admin order, each loading independently.
+          Skipped entirely while the Spotify feed is showing. */}
+      {!feed.data &&
+        shell.data?.sections.map((descriptor) =>
+          descriptor.payload ? (
+            <HomeSection key={descriptor.id} payload={descriptor.payload} />
+          ) : (
+            <RemoteSection key={descriptor.id} id={descriptor.id} title={descriptor.title} />
+          )
+        )}
     </div>
   );
 }

@@ -115,6 +115,8 @@ let streamKicks = 0;
 let autoResumes = 0;
 /** Date.now() of the last USER-ordered pause (store pause action). */
 let userPauseAt = 0;
+/** The pagehide snapshot listener is registered once per document. */
+let pageHideWired = false;
 
 function disarmStallWatchdog(): void {
   if (stallTimer) {
@@ -650,6 +652,7 @@ function saveSessionSnapshot(force = false): void {
         queue: queue.slice(0, SESSION_QUEUE_MAX),
         index: Math.min(index, SESSION_QUEUE_MAX - 1),
         position: Math.max(0, Math.floor(progress || 0)),
+        playing: usePlayerStore.getState().isPlaying,
         at: now,
       }),
     );
@@ -658,17 +661,17 @@ function saveSessionSnapshot(force = false): void {
   }
 }
 
-function loadSessionSnapshot(): { track: Track; queue: Track[]; index: number; position: number } | null {
+function loadSessionSnapshot(): { track: Track; queue: Track[]; index: number; position: number; playing: boolean; at: number } | null {
   try {
     if (typeof localStorage === "undefined") return null;
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
-    const s = JSON.parse(raw) as { track: Track; queue: Track[]; index: number; position: number; at: number };
+    const s = JSON.parse(raw) as { track: Track; queue: Track[]; index: number; position: number; at: number; playing?: boolean };
     if (!s?.track?.id || !Array.isArray(s.queue) || !s.queue.length) return null;
     if (!Number.isFinite(s.at) || Date.now() - s.at > SESSION_MAX_AGE_MS) return null;
     const index = Math.max(0, Math.min(s.index, s.queue.length - 1));
     const track = s.queue[index]?.id === s.track.id ? s.track : s.queue[index] || s.track;
-    return { track, queue: s.queue, index, position: Math.max(0, Number(s.position) || 0) };
+    return { track, queue: s.queue, index, position: Math.max(0, Number(s.position) || 0), playing: Boolean(s.playing), at: s.at };
   } catch {
     return null;
   }
@@ -875,18 +878,42 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (!el) return;
     el.volume = get().volume;
 
-    // Cold restart: iOS threw the backgrounded PWA away — bring back the
-    // last song (paused, at its last position) so one tap on play resumes.
+    // Cold restart: iOS threw the backgrounded PWA away, or the router
+    // fell back to a full page load — bring the last song back. When the
+    // snapshot is only seconds old and the song WAS playing (the sign of
+    // an accidental reload, e.g. a navigation that fell back), resume
+    // playing right away instead of coming back paused: a tap that
+    // navigates must never stop the music.
     const restored = loadSessionSnapshot();
     if (restored && !get().current) {
-      set({
-        current: restored.track,
-        queue: restored.queue,
-        index: restored.index,
-        progress: restored.position,
-        status: "paused",
-        isPlaying: false,
-      });
+      const freshReload = restored.playing && Date.now() - restored.at < 20_000;
+      if (freshReload) {
+        set({
+          current: restored.track,
+          queue: restored.queue,
+          index: restored.index,
+          progress: restored.position,
+          status: "resolving",
+          isPlaying: true,
+        });
+        void startTrack(restored.track, restored.queue, restored.index, restored.position);
+      } else {
+        set({
+          current: restored.track,
+          queue: restored.queue,
+          index: restored.index,
+          progress: restored.position,
+          status: "paused",
+          isPlaying: false,
+        });
+      }
+    }
+
+    // iOS fires pagehide for reloads and navigations — snapshot so a
+    // fresh load can pick the song back up at the right second.
+    if (!pageHideWired) {
+      pageHideWired = true;
+      window.addEventListener("pagehide", () => saveSessionSnapshot(true));
     }
 
     el.addEventListener("timeupdate", () => {

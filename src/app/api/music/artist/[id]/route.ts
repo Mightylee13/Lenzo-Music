@@ -70,6 +70,56 @@ async function playCountsFor(tracks: Track[], count = 5): Promise<Record<string,
   return out;
 }
 
+/**
+ * Exact catalogue size per artist — walked once through the paged source
+ * (25 per page, capped), deduped across id spaces (engine rows and lenzo
+ * rows can carry different ids for the same song: same title + ~same
+ * duration collapses), then cached 12h. The first request for an artist
+ * races the walk against 7s so the page never stalls; the walk keeps
+ * running in the background and a later request serves the cached total.
+ */
+const totalTracksCache = new Map<string, { at: number; total: number }>();
+const TOTAL_TRACKS_TTL = 12 * 60 * 60 * 1000;
+const TOTAL_TRACKS_MAX_PAGES = 8;
+
+async function totalTracksFor(name: string): Promise<number | null> {
+  const q = (name || "").trim();
+  const key = slug(q);
+  if (!q || !key) return null;
+  const hit = totalTracksCache.get(key);
+  if (hit && Date.now() - hit.at < TOTAL_TRACKS_TTL) return hit.total;
+
+  const walk = async (): Promise<number | null> => {
+    const seenIds = new Set<string>();
+    const seenSongs = new Set<string>();
+    let offset = 0;
+    for (let page = 0; page < TOTAL_TRACKS_MAX_PAGES; page++) {
+      const res = await artistTracksPage(q, offset, 25);
+      for (const t of res.tracks) {
+        if (seenIds.has(t.id)) continue;
+        const songKey = `${slug(t.title)}@${Math.round((t.duration || 0) / 3)}`;
+        if (seenSongs.has(songKey)) continue;
+        seenIds.add(t.id);
+        seenSongs.add(songKey);
+      }
+      if (!res.tracks.length || !res.hasMore || res.nextOffset === null) break;
+      offset = res.nextOffset;
+    }
+    return seenIds.size || null;
+  };
+
+  const pending = walk()
+    .then((total) => {
+      if (total) totalTracksCache.set(key, { at: Date.now(), total });
+      return total;
+    })
+    .catch(() => null);
+  return Promise.race([
+    pending,
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 7000)),
+  ]);
+}
+
 export async function GET(_request: Request, ctx: RouteContext<"/api/music/artist/[id]">) {
   const { id } = await ctx.params;
   const name = decodeURIComponent(id.startsWith("ar_") ? id.slice(3) : id).replace(/-/g, " ");
@@ -152,6 +202,8 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
           url: a.url,
         }));
 
+      const totalTracks = await totalTracksFor(name).catch(() => null);
+
       return NextResponse.json({
         artist: {
           id: expectedId,
@@ -177,6 +229,7 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
           : null,
         topTracks,
         tracks: [...topTracks, ...extra],
+        totalTracks: totalTracks ?? undefined,
         albums,
         related,
         playCounts,
@@ -266,6 +319,7 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
       pick: null,
       latestRelease: ownAlbums[0] ?? null,
       tracks,
+      totalTracks: (await totalTracksFor(name).catch(() => null)) ?? undefined,
       albums: ownAlbums,
       related,
       playCounts,
