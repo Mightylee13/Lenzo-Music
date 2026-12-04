@@ -38,6 +38,42 @@ function parseDuration(value: unknown): number {
   return 0;
 }
 
+export interface LenzoTrackMeta {
+  releaseDate?: string;
+  albumType?: Track["albumType"];
+  trackNumber?: number;
+  totalTracks?: number;
+}
+
+/**
+ * Full single-track metadata from the lenzo web-player scrapers
+ * (/api/spotify/track): Spotify-native EXACT releaseDate, albumType,
+ * trackNumber, play count — cached 30 minutes per track on their side.
+ * Accepts a bare 22-char track id. Returns null on any failure so callers
+ * can treat it as pure enrichment.
+ */
+export async function lenzoTrackMeta(trackId: string): Promise<LenzoTrackMeta | null> {
+  const tid = String(trackId || "").trim();
+  if (!/^[A-Za-z0-9]{10,40}$/.test(tid)) return null;
+  try {
+    const url = `${LENZO_API_BASE}/api/spotify/track?url=${encodeURIComponent(tid)}`;
+    const payload = await fetchJson<{ result?: Record<string, unknown> } & Record<string, unknown>>(url, 6000);
+    const r = (payload.result ?? payload) as Record<string, unknown>;
+    const out: LenzoTrackMeta = {};
+    const rd = typeof r.releaseDate === "string" ? r.releaseDate.slice(0, 10) : undefined;
+    if (rd && /^\d{4}-\d{2}-\d{2}$/.test(rd)) out.releaseDate = rd;
+    const at = typeof r.albumType === "string" ? r.albumType.toLowerCase() : "";
+    if (at === "album" || at === "single" || at === "ep") out.albumType = at;
+    const tn = typeof r.trackNumber === "number" ? r.trackNumber : 0;
+    if (tn > 0) out.trackNumber = tn;
+    const tt = typeof r.totalTracks === "number" ? r.totalTracks : 0;
+    if (tt > 0) out.totalTracks = tt;
+    return out.releaseDate || out.albumType ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 export function slugifyText(value: string): string {
   return value
     .toLowerCase()
@@ -364,9 +400,22 @@ export async function resolveViaLenzo(track: Track, quality = "256"): Promise<Re
     if (!type.startsWith("audio/")) {
       throw new Error(`lenzo stream content-type ${type || "unknown"}`);
     }
+    // Length band: their converter chain sometimes answers with a 15-30s
+    // clip or preview. The headers still say audio/mpeg, but the byte
+    // count cannot lie — even at the lowest served bitrate (64 kbps =
+    // 8000 B/s) a full-length file out-sizes any clip. A 206's total comes
+    // from content-range; a 200's content-length IS the total.
+    const contentLen = parseInt(res.headers.get("content-length") || "", 10);
+    const rangeTotal = /^bytes \d+-\d+\/(\d+)$/.exec(res.headers.get("content-range") || "")?.[1];
+    const totalBytes = rangeTotal ? Number(rangeTotal) : res.status === 200 ? contentLen : NaN;
+    if (track.duration && Number.isFinite(totalBytes) && totalBytes > 0) {
+      const estMaxSec = totalBytes / 8000;
+      if (estMaxSec < track.duration * 0.7) {
+        throw new Error(`lenzo stream is a clip (${Math.round(estMaxSec)}s max, song is ${track.duration}s)`);
+      }
+    }
     // A ranged 206 legitimately carries a small content-length (the probe
     // asks for 2 KiB) — only guard FULL 200 responses against error pages.
-    const contentLen = parseInt(res.headers.get("content-length") || "", 10);
     if (res.status === 200 && Number.isFinite(contentLen) && contentLen < 4096) {
       throw new Error("lenzo stream too small, likely not audio");
     }

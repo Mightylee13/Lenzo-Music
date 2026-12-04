@@ -766,19 +766,28 @@ function scoreCandidate(hit: { titleTxt: string; channel: string; idx: number },
   if (titleTokens.length) {
     score += (titleTokens.filter((tk) => t.includes(tk)).length / titleTokens.length) * 1.0;
   }
-  if (wantFirstArtist && (channel.includes(wantFirstArtist) || t.includes(wantFirstArtist))) score += 0.5;
+  const artistPresent = Boolean(wantFirstArtist) && (channel.includes(wantFirstArtist) || t.includes(wantFirstArtist));
+  if (artistPresent) score += 0.5;
+  else if (wantFirstArtist) score -= 0.7; // right title, but someone else's song
+  // DISQUALIFIERS, not penalties: an instrumental, sped-up re-upload or
+  // cover with matching duration used to WIN when the real recording
+  // missed the top-5 ("some songs just play the beat"). Phrases compare in
+  // slug form — the old space-separated checks never matched a slugged
+  // title, so beats were never penalised at all. Words the requested track
+  // itself carries stay allowed (the official "… (Sped Up)" drop).
+  const DISQUALIFY = ["instrumental", "karaoke", "type-beat", "8d-audio", "sped-up", "slowed", "reverb", "nightcore", "cover"];
+  if (DISQUALIFY.some((w) => t.includes(w) && !wantTitle.includes(w))) return -99;
+  if (t.includes("remix") && !wantTitle.includes("remix")) return -99;
   const JUNK = [
-    "interview", "reaction", "instrumental", "karaoke", "type beat", "full album",
-    "megamix", "performance", "cover", "1 hour", "mix", "visualizer", "snippet",
+    "interview", "reaction", "full-album",
+    "megamix", "performance", "1-hour", "mix", "visualizer", "snippet",
     // Talk-content markers — an interview titled like the song once beat the
     // real track ("Money" by Abefe played a conversation, verified live).
-    "podcast", "episode", "vlog", "skit", "documentary", "behind the scenes",
+    "podcast", "episode", "vlog", "skit", "documentary", "behind-the-scenes",
   ];
   if (JUNK.some((w) => t.includes(w))) score -= 0.6;
   if (["podcast", "interview", "radio", "tv"].some((w) => channel.includes(w))) score -= 0.3;
-  const VARIANT = ["remix", "sped up", "slowed", "nightcore", "8d audio", "live"];
-  const variantHit = VARIANT.find((w) => t.includes(w));
-  if (variantHit && !wantTitle.includes(variantHit)) score -= 0.5;
+  if (t.includes("live") && !wantTitle.includes("live")) score -= 0.5;
   score -= hit.idx * 0.05;
   return score;
 }

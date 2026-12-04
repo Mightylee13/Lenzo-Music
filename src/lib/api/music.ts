@@ -4,7 +4,7 @@ import { ApiError, callUpstream } from "@/lib/api/client";
 import { backupResolve, backupSearchTracks } from "@/lib/api/backup";
 import { decorateWithItunesReleases } from "@/lib/api/itunes";
 import { deezerSearchTitles } from "@/lib/api/deezer";
-import { lenzoLyrics, lenzoSearch, resolveViaLenzo } from "@/lib/api/lenzoApi";
+import { lenzoLyrics, lenzoSearch, lenzoTrackMeta, resolveViaLenzo } from "@/lib/api/lenzoApi";
 import {
   albumsFromTracks,
   isSoundCloudSet,
@@ -195,8 +195,59 @@ function relevance(text: string, q: string): number {
 /* Search                                                              */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Spotify-native EXACT release dates for rows whose only timestamp is the
+ * CURRENT year (the engine's granularity): the "New" badge's 2.5-month
+ * window can only ever apply to those, so exact dates are worth one
+ * lenzo /api/spotify/track call each — capped, parallel, and raced so a
+ * slow lenzo never stalls a search. Older rows keep their year-only date
+ * (they can never badge) and fall through to the iTunes/Deezer decoration.
+ */
+async function enrichRecentTrackDates(tracks: Track[], capMs = 3500): Promise<void> {
+  const year = String(new Date().getFullYear());
+  // Both engine shapes: bare "2026" (track mapping) and "2026-01-01"
+  // (year-normalized dates from the catalogues or the album fold).
+  const jan1 = `${year}-01-01`;
+  const candidates = tracks.filter(
+    (t) => t.providerId && (t.releaseDate === year || t.releaseDate === jan1),
+  );
+  if (!candidates.length) return;
+  const work = Promise.allSettled(
+    candidates.slice(0, 8).map(async (t) => {
+      const meta = await lenzoTrackMeta(t.providerId!);
+      if (!meta?.releaseDate) return;
+      t.releaseDate = meta.releaseDate;
+      if (meta.albumType && !t.albumType) t.albumType = meta.albumType;
+    }),
+  );
+  await Promise.race([work, new Promise<void>((r) => setTimeout(r, capMs))]);
+}
+
+/**
+ * The one date pipeline for every search leg, so the "New" badge works
+ * wherever the rows came from: exact Spotify dates for current-year rows
+ * (lenzo /api/spotify/track), year-shaped leftovers cleared (they would
+ * block the fill below and can never badge correctly on their own), full
+ * dates from iTunes/Deezer for the rest, then a second exact-date pass for
+ * rows the catalogues could only date to the year. Every stage is capped
+ * and cache-backed, so a slow source delays a cold search by a bounded
+ * beat and repeats are free.
+ */
+async function finalizeTrackDates(tracks: Track[]): Promise<void> {
+  await enrichRecentTrackDates(tracks);
+  for (const t of tracks) {
+    const rd = t.releaseDate;
+    if (rd && (/^\d{4}$/.test(rd) || /^\d{4}-01-01$/.test(rd))) t.releaseDate = undefined;
+  }
+  await Promise.race([
+    decorateWithItunesReleases(tracks),
+    new Promise<void>((r) => setTimeout(r, 2500)),
+  ]);
+  await enrichRecentTrackDates(tracks, 2000);
+}
+
 /** Shared post-processing for engine search payloads (remote or in-lambda). */
-function buildEngineSearchResults(found: EngineSearchOutcome, label: string, sinceMs: number, q: string): SearchResults {
+async function buildEngineSearchResults(found: EngineSearchOutcome, label: string, sinceMs: number, q: string): Promise<SearchResults> {
   const tracks = found.tracks.map(engineTrackToTrack);
   // The same recording often surfaces several times (single +
   // album + compilation appearances) — keep the first, most
@@ -233,6 +284,8 @@ function buildEngineSearchResults(found: EngineSearchOutcome, label: string, sin
   }
   const albums = mergeAlbums(grouped, native);
   const artists = found.artists.map(engineArtistToArtist);
+  // Dates for the New badge are applied by finalizeTrackDates in
+  // searchSpotify, on whichever leg won.
   console.log(`[search] ${label} ${Date.now() - sinceMs}ms q=${q}`);
   return { tracks: dedupedTracks, albums, artists, playlists: [], podcasts: [], total: dedupedTracks.length + albums.length + artists.length };
 }
@@ -349,6 +402,10 @@ async function searchSpotify(q: string): Promise<SearchResults> {
     for (const t of viaLenzo.tracks) noteSuggestion(t.title);
     for (const a of viaLenzo.albums) noteSuggestion(a.title);
     for (const a of viaLenzo.artists) noteSuggestion(a.name);
+    // Lenzo search rows carry no release dates at all — run the badge
+    // date pipeline on them too (catalogue dates + exact Spotify dates
+    // for current-year rows).
+    await finalizeTrackDates(viaLenzo.tracks);
     return viaLenzo;
   }
 
@@ -368,14 +425,15 @@ async function searchSpotify(q: string): Promise<SearchResults> {
     for (const t of viaEngine.tracks) noteSuggestion(t.title);
     for (const a of viaEngine.albums) noteSuggestion(a.title);
     for (const a of viaEngine.artists) noteSuggestion(a.name);
+    await finalizeTrackDates(viaEngine.tracks);
     return viaEngine;
   }
   try {
     const raw = await callUpstream({ endpoint: "search.spotify", params: { query: q }, timeoutMs: 8000 });
     const tracks = normalizeSpotifyTracks(raw);
-    // The upstream sends no releaseDate/albumType — fill them from
-    // iTunes so "New ·" and real EP/Single/Album labels work.
-    await decorateWithItunesReleases(tracks);
+    // The upstream sends no releaseDate/albumType — the same date
+    // pipeline fills them (iTunes/Deezer + exact Spotify dates).
+    await finalizeTrackDates(tracks);
     for (const t of tracks) noteSuggestion(t.title);
     // Group the tracks into real albums so source tabs (and searchAll)
     // all surface clickable album cards backed by playable tracks.
@@ -719,6 +777,9 @@ export async function artistTracksPage(
       seen.add(t.id);
       tracks.push(t);
     }
+    // Engine continuation rows carry year-only dates — the full date
+    // pipeline gives fresh drops exact dates (and badges) on artist pages.
+    await finalizeTrackDates(tracks);
     const hasMore = raw.length >= limit;
     return { tracks, hasMore, nextOffset: hasMore ? offset + limit : null };
   });
@@ -820,6 +881,7 @@ async function hedgedResolve(
       try {
         const result = await withTimeout(attempt.run(), ATTEMPT_TIMEOUT_MS, `${attempt.label} timed out`);
         if (!result?.audioUrl || !identityMatches(track, result)) throw new AttemptRejected("identity/empty");
+        if (!durationMatches(track, result)) throw new AttemptRejected("duration mismatch");
         return result;
       } catch (err) {
         if (!(err instanceof AttemptRejected)) {
@@ -1054,13 +1116,19 @@ export async function resolveTrack(track: Track, force = false, quality = "256")
       );
     }
 
-    // 0. THE RACE ORDER. Lenzo API leads for Spotify-source rows (direct
-    // web-player scrapers + converter chain with Range support — no YouTube
-    // matching); the engine joins as hedge (head start 1) and stays first
-    // for everything else. When Google bot-blocks this IP the direct
-    // googlevideo path dies, but engineYtAudio falls back to trusted
-    // public instance proxies (engine-validated video id, THEIR IP) — so
-    // the engine attempt stays alive even on datacenter hosts.
+    // 0. THE RACE ORDER. Lenzo API leads for Spotify-source rows — its
+    // /api/spotify/stream converts the EXACT spotify URL (identity keyed
+    // on the track, not a text search) with Range support and per-quality
+    // bitrates. Every lenzo answer is still verified before it can win:
+    // content-type must be audio and the byte-length band must fit the
+    // song's duration (a 15-30s clip cannot hide its size). The engine
+    // hedges ~2.5s behind: its YouTube pick is judged (title + artist +
+    // duration) and proven, so it covers lenzo's cold conversions and
+    // lenzo answers that fail verification. When Google bot-blocks this
+    // IP the direct googlevideo path dies, but engineYtAudio falls back
+    // to trusted public instance proxies (engine-validated video id,
+    // THEIR IP) — so the engine attempt stays alive even on datacenter
+    // hosts.
     const sourceUrl = track.url && isAllowedProviderUrl(track.url) ? track.url : undefined;
     const provider = sourceUrl ? providerFor(sourceUrl) : null;
 
@@ -1073,10 +1141,6 @@ export async function resolveTrack(track: Track, force = false, quality = "256")
       } });
     }
     if (track.title) {
-      // The engine runs in the same hedge race as the mirrors (head start
-      // 0 instead of a solo 6s window): when it is healthy it still
-      // answers first (~1-2s judge), and when it is bot-blocked its fast
-      // "no audio" verdict no longer delays the mirror attempts.
       attempts.push({ label: "engine", run: () => resolveViaEngine(track, force) });
     }
 
@@ -1149,14 +1213,29 @@ function identityMatches(track: Track, resolved: ResolvedAudio): boolean {
     wantTokens.filter((t) => resolvedSlug.includes(t)).length / wantTokens.length;
   if (covered < 0.6) return false;
   // Variant trap: the resolved title announces a different cut of the song
-  // (remix, sped up…) than the one the catalogue listed — and the artist
-  // field belongs to someone else entirely (a re-uploader).
-  // ("lyric video" stays allowed — it is the same recording; covers and
-  // karaoke are different recordings of the words, so they are rejected.)
-  if (/\b(remix(es)?|bootleg|sped\s*up|slowed|nightcore|8d\s*audio|performance|cover|karaoke)\b/.test(resolvedSlug) && !wantSlug.includes("remix")) {
+  // (remix, sped up, instrumental…) than the one the catalogue listed —
+  // and the artist field belongs to someone else entirely (a re-uploader).
+  // (Slugs hyphenate phrases, so the patterns match "sped-up" too, and a
+  // word the requested title itself carries stays allowed. "lyric video"
+  // stays allowed — it is the same recording; covers and karaoke are
+  // different recordings of the words, so they are rejected.)
+  const variant = /\b(remix(es)?|bootleg|sped[-\s]?up|slowed|nightcore|8d[-\s]?audio|performance|cover|karaoke|instrumental|type[-\s]?beat)\b/.exec(resolvedSlug)?.[0];
+  if (variant && !wantSlug.includes(variant)) {
     return false;
   }
   return true;
+}
+
+/**
+ * Duration gate for every resolver attempt: a 15-30s preview, a clipped
+ * file or an hour-long mix is not the listed song even when the converter
+ * swears it is. 25% is loose enough for remaster drift and VBR metadata.
+ */
+function durationMatches(track: Track, resolved: ResolvedAudio): boolean {
+  const want = track.duration;
+  const got = resolved.duration;
+  if (!want || !got || got <= 0) return true;
+  return Math.abs(got - want) / want <= 0.25;
 }
 
 /**

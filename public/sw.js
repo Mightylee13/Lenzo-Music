@@ -18,7 +18,7 @@
 
    ============================================================ */
 
-const AUDIO_CACHE = "audio-cache-v1";
+const AUDIO_CACHE = "audio-cache-v2";
 const AUDIO_KEY_PREFIX = "/__audio__/";
 const AUDIO_MAX_ENTRIES = 250;
 
