@@ -58,6 +58,8 @@ interface TrackListProps {
   warmLimit?: number;
   /** Real play counts (track id → count) — shown instead of the duration when present. */
   playCounts?: Record<string, number>;
+  /** Replaces the artist line under the title (e.g. play counts on artist Popular rows). */
+  subtitle?: (track: Track) => string | undefined;
 }
 
 export default function TrackList({
@@ -70,6 +72,7 @@ export default function TrackList({
   emptyMessage = "Nothing here yet.",
   warmLimit = 3,
   playCounts,
+  subtitle,
 }: TrackListProps) {
   const [sheetTrack, setSheetTrack] = useState<Track | null>(null);
   const router = useRouter();
@@ -225,7 +228,9 @@ export default function TrackList({
                     )}
                   </span>
                   <span className="block truncate text-xs text-muted">
-                    {track.artistId ? (
+                    {subtitle ? (
+                      subtitle(track)
+                    ) : track.artistId ? (
                       // A real <Link> can't live inside the row <button>, so
                       // navigate programmatically instead (valid HTML, same UX).
                       <span
