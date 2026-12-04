@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ChevronDown, ChevronUp, Loader2 } from "lucide-react";
 import TrackList from "@/components/tracks/TrackList";
+import { formatDuration } from "@/lib/client/fetcher";
 import type { Track } from "@/types";
 
 interface PopularTracksProps {
@@ -23,7 +24,7 @@ export default function PopularTracks({ tracks, playCounts, hasMore, loadingMore
 
   // Spotify puts the play count under the title; rows without one show the duration.
   const subtitle = playCounts
-    ? (t: Track) => (playCounts[t.id] !== undefined ? playCounts[t.id].toLocaleString("en-US") : undefined)
+    ? (t: Track) => (playCounts[t.id] !== undefined ? playCounts[t.id].toLocaleString("en-US") : formatDuration(t.duration))
     : undefined;
 
   return (

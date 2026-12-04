@@ -103,7 +103,11 @@ const PRELOAD_AHEAD_SEC = 75;
  */
 const STALL_WATCHDOG_MS = 9000;
 const KICK_FALLBACK_MS = 6000;
-const MAX_STREAM_KICKS = 2;
+// A heavy navigation (artist/album page with its payload and artwork) can
+// starve the live stream on a slow connection for well over a minute —
+// each re-kick re-requests at the same position, so keep trying with a
+// growing backoff instead of going silent after ~30s.
+const MAX_STREAM_KICKS = 4;
 const MAX_AUTO_RESUMES = 3;
 let stallTimer: ReturnType<typeof setTimeout> | null = null;
 let kickTimer: ReturnType<typeof setTimeout> | null = null;
@@ -163,7 +167,7 @@ function armStallWatchdog(el: HTMLAudioElement): void {
         return;
       }
       if (el.readyState < 3) kickStream(el, el.currentTime || 0, true);
-    }, KICK_FALLBACK_MS);
+    }, KICK_FALLBACK_MS * streamKicks);
   }, STALL_WATCHDOG_MS);
 }
 

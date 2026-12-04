@@ -61,7 +61,11 @@
     }
     to {
       opacity: 1;
-      transform: translateY(0);
+      /* `none`, not translateY(0): fill-mode `both` keeps the last frame
+         applied forever, and a remaining transform would turn this wrapper
+         into the containing block for position:fixed/sticky descendants
+         (the artist page's collapsing header) after the animation ends. */
+      transform: none;
     }
   }
   @keyframes slide-right {

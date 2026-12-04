@@ -302,6 +302,7 @@ export default function TrackList({
                   </button>
                 )}
                 {!compact &&
+                  !subtitle &&
                   (playCounts && playCounts[track.id] !== undefined ? (
                     <span className="w-20 text-right text-xs tabular-nums text-faint">{formatCount(playCounts[track.id])}</span>
                   ) : (
