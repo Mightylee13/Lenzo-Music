@@ -521,7 +521,10 @@ function SearchResultsView({ results, query, tracks }: { results: SearchResults;
                 >
                   <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className="size-12 shrink-0 rounded-lg object-cover" loading="lazy" />
                   <span className="min-w-0 flex-1">
-                    <span className={`block truncate text-sm font-bold ${isCurrent ? "text-cyan" : "text-ink"}`}>{row.title}</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className={`min-w-0 truncate text-sm font-bold ${isCurrent ? "text-cyan" : "text-ink"}`}>{row.title}</span>
+                      {row.track?.explicit && <span className="shrink-0 rounded bg-white/10 px-1 text-[10px] font-bold text-muted">E</span>}
+                    </span>
                     <span className="block truncate text-xs text-muted">{row.subtitle}</span>
                   </span>
                   <span className="grid size-9 shrink-0 place-items-center rounded-full bg-white/8 text-ink">
@@ -619,7 +622,10 @@ function TopResultCard({ row, isPlaying }: { row: { kind: string; id: string; ti
       />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[10px] font-bold uppercase tracking-[0.2em] text-muted">Top result</span>
-        <span className="mt-0.5 block truncate text-sm font-extrabold tracking-tight text-ink">{row.title}</span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="min-w-0 truncate text-sm font-extrabold tracking-tight text-ink">{row.title}</span>
+          {row.track?.explicit && <span className="shrink-0 rounded bg-white/10 px-1 text-[10px] font-bold text-muted">E</span>}
+        </span>
         <span className="block truncate text-xs text-muted">{row.subtitle}</span>
       </span>
       {isCurrentSong && (
