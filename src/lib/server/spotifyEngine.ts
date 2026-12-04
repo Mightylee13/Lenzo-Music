@@ -767,8 +767,15 @@ function scoreCandidate(hit: { titleTxt: string; channel: string; idx: number },
     score += (titleTokens.filter((tk) => t.includes(tk)).length / titleTokens.length) * 1.0;
   }
   if (wantFirstArtist && (channel.includes(wantFirstArtist) || t.includes(wantFirstArtist))) score += 0.5;
-  const JUNK = ["interview", "reaction", "instrumental", "karaoke", "type beat", "full album", "megamix", "performance", "cover", "1 hour", "mix", "visualizer", "snippet"];
+  const JUNK = [
+    "interview", "reaction", "instrumental", "karaoke", "type beat", "full album",
+    "megamix", "performance", "cover", "1 hour", "mix", "visualizer", "snippet",
+    // Talk-content markers — an interview titled like the song once beat the
+    // real track ("Money" by Abefe played a conversation, verified live).
+    "podcast", "episode", "vlog", "skit", "documentary", "behind the scenes",
+  ];
   if (JUNK.some((w) => t.includes(w))) score -= 0.6;
+  if (["podcast", "interview", "radio", "tv"].some((w) => channel.includes(w))) score -= 0.3;
   const VARIANT = ["remix", "sped up", "slowed", "nightcore", "8d audio", "live"];
   const variantHit = VARIANT.find((w) => t.includes(w));
   if (variantHit && !wantTitle.includes(variantHit)) score -= 0.5;
@@ -784,7 +791,18 @@ function scoreCandidate(hit: { titleTxt: string; channel: string; idx: number },
  * (converter-hand-off mode, e.g. when this IP is bot-blocked) the judge is
  * the gatekeeper and the converter's own probe checks playability.
  */
-async function engineYtPick(want: { title: string; artist: string }, opts: { prove?: boolean } = {}): Promise<{ kind: "ok"; pick: EngineYtPick } | { kind: "unprovable" } | null> {
+/** "3:15" / "1:02:33" → seconds; null when unreadable. */
+function parseLengthText(s: unknown): number | null {
+  if (typeof s !== "string") return null;
+  const parts = s.trim().split(":").map((x) => Number(x));
+  if (parts.length < 2 || parts.some((n) => !Number.isFinite(n))) return null;
+  return parts.reduce((acc, n) => acc * 60 + n, 0);
+}
+
+async function engineYtPick(
+  want: { title: string; artist: string; durationSec?: number },
+  opts: { prove?: boolean } = {},
+): Promise<{ kind: "ok"; pick: EngineYtPick } | { kind: "unprovable" } | null> {
   const prove = opts.prove !== false;
   if (!want.title) return null;
   const q = [want.title, want.artist, "official audio"].filter(Boolean).join(" ");
@@ -826,10 +844,23 @@ async function engineYtPick(want: { title: string; artist: string }, opts: { pro
         videoId: v.videoId as string,
         titleTxt: runsText(v.title) || (typeof v.title === "string" ? (v.title as string) : ""),
         channel: runsText(v.ownerText) || runsText(v.longBylineText),
+        // YouTube lists each result's length — free identity evidence that
+        // costs nothing to read while judging.
+        listedSec: parseLengthText(asRecord(v.lengthText)?.simpleText),
       }));
 
-    candidates.sort((a, b) => scoreCandidate(b, want) - scoreCandidate(a, want));
-    const judged = candidates.map((c) => ({ c, score: scoreCandidate(c, want) }));
+    // Duration pre-filter: a song is known to be ~N seconds; an interview,
+    // podcast clip or hour mix titled like the song deviates far more than
+    // 25%. Drop those BEFORE proving so neither the proven path nor the
+    // converter hand-off can ever receive them. Listings without a readable
+    // length stay in (never dead-end on missing metadata).
+    const wanted = typeof want.durationSec === "number" && want.durationSec > 0 ? want.durationSec : null;
+    const acceptable = wanted
+      ? candidates.filter((c) => c.listedSec === null || Math.abs(c.listedSec - wanted) / wanted <= 0.25)
+      : candidates;
+    const judged = acceptable
+      .map((c) => ({ c, score: scoreCandidate(c, want) }))
+      .sort((a, b) => b.score - a.score);
     for (const { c: video, score } of judged) {
       if (score < 0.4) break; // nothing looks like the song
       if (!prove) {
@@ -841,7 +872,7 @@ async function engineYtPick(want: { title: string; artist: string }, opts: { pro
             videoId: video.videoId,
             youtubeTitle: video.titleTxt,
             watchUrl: `https://www.youtube.com/watch?v=${video.videoId}`,
-            durationSec: null,
+            durationSec: video.listedSec,
             bitrate: null,
             client: "engine",
           },
@@ -849,13 +880,16 @@ async function engineYtPick(want: { title: string; artist: string }, opts: { pro
       }
       const audio = await engineYtAudio(video.videoId);
       if (audio?.url) {
+        // Second layer: search metadata can lie — verify the REAL stream
+        // length too before committing the pick.
+        if (wanted && audio.lengthSeconds && Math.abs(audio.lengthSeconds - wanted) / wanted > 0.25) continue;
         return {
           kind: "ok",
           pick: {
             videoId: video.videoId,
             youtubeTitle: video.titleTxt,
             watchUrl: `https://www.youtube.com/watch?v=${video.videoId}`,
-            durationSec: audio.lengthSeconds,
+            durationSec: audio.lengthSeconds ?? video.listedSec,
             bitrate: null,
             client: "engine",
           },
@@ -885,7 +919,7 @@ export interface EngineResolution {
  * full-length YouTube source. Cached per canonical query — unless forced
  * (a stale pick is being retried after its audio failed mid-stream).
  */
-export async function engineResolve(want: { title: string; artist: string }, force = false, opts: { prove?: boolean } = {}): Promise<EngineResolution | null> {
+export async function engineResolve(want: { title: string; artist: string; durationSec?: number }, force = false, opts: { prove?: boolean } = {}): Promise<EngineResolution | null> {
   const title = want.title.trim();
   const artist = want.artist.trim();
   if (!title) return null;
@@ -917,7 +951,7 @@ export async function engineResolve(want: { title: string; artist: string }, for
           return covered >= 0.5;
         }) ?? null;
       if (canonical) {
-        const p = await engineYtPick({ title: canonical.title, artist: canonical.artist }, { prove });
+        const p = await engineYtPick({ title: canonical.title, artist: canonical.artist, durationSec: want.durationSec }, { prove });
         if (p?.kind === "ok") return p;
         if (p?.kind === "unprovable") return p;
       }
@@ -925,7 +959,7 @@ export async function engineResolve(want: { title: string; artist: string }, for
       /* catalogue down — try the raw title below */
     }
     // 2. Raw title/artist with the judge as the gatekeeper.
-    return await engineYtPick({ title, artist }, { prove });
+    return await engineYtPick({ title, artist, durationSec: want.durationSec }, { prove });
   };
 
   try {

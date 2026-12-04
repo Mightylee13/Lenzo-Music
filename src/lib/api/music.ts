@@ -1000,7 +1000,7 @@ async function resolveViaEngine(track: Track, force = false): Promise<ResolvedAu
     if (!track.id.startsWith("tr_yt_") && !identityMatches(track, resolved)) throw new Error("engine audio identity mismatch");
     return resolved;
   }
-  const res = await engineResolve({ title: track.title, artist: track.artist }, force, { prove: true });
+  const res = await engineResolve({ title: track.title, artist: track.artist, durationSec: track.duration || undefined }, force, { prove: true });
   if (!res) throw new Error("engine found no full-length audio");
   const resolved: ResolvedAudio = {
     audioUrl: engineStreamUrl(res, track),
@@ -1229,7 +1229,7 @@ async function resolveSoundcloud(url: string): Promise<ResolvedAudio> {
  * mirror's ytmp3 converter, whose own probe guarantees playable bytes.
  */
 async function resolveYouTubeJudged(track: Track): Promise<ResolvedAudio> {
-  const res = await engineResolve({ title: track.title, artist: track.artist }, false, { prove: false });
+  const res = await engineResolve({ title: track.title, artist: track.artist, durationSec: track.duration || undefined }, false, { prove: false });
   if (!res?.watchUrl) throw new Error("engine judged no YouTube match");
   return resolveYouTube(res.watchUrl);
 }
