@@ -21,14 +21,20 @@ export default function PopularTracks({ tracks, playCounts, hasMore, loadingMore
   const [expanded, setExpanded] = useState(false);
   const visible = expanded ? tracks : tracks.slice(0, INITIAL_COUNT);
 
+  // Spotify puts the play count under the title; rows without one show the duration.
+  const subtitle = playCounts
+    ? (t: Track) => (playCounts[t.id] !== undefined ? playCounts[t.id].toLocaleString("en-US") : undefined)
+    : undefined;
+
   return (
     <section>
       <h2 className="mb-3 text-xl font-extrabold text-ink">Popular</h2>
       <TrackList
         tracks={visible}
         showIndex
-        showAlbum
+        showAlbum={false}
         playCounts={playCounts}
+        subtitle={subtitle}
         emptyMessage="No tracks found for this artist yet."
       />
       {tracks.length > INITIAL_COUNT && (

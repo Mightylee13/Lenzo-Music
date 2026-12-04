@@ -1,25 +1,26 @@
 import { NextResponse } from "next/server";
 import { artistTracksPage, lookupArtist } from "@/lib/api/music";
-import { lenzoArtistBio, lenzoSearch, lenzoTrackMeta } from "@/lib/api/lenzoApi";
+import { lenzoArtistBio, lenzoArtistProfile, lenzoSearch, lenzoTrackMeta } from "@/lib/api/lenzoApi";
 import { slug } from "@/lib/api/normalizers";
-import type { Track } from "@/types";
+import type { Album, Artist, Track } from "@/types";
 
 /**
  * GET /api/music/artist/[id] — `id` is the app-level artist key
- * (`ar_<slug-of-name>`) produced by the normalizers, so the display
- * name is recoverable and a targeted re-search builds the profile.
+ * (`ar_<slug-of-name>`), so the display name is recoverable. Raw
+ * Spotify artist ids (and `ar_sp_<id>` keys) also resolve.
  *
- * Tracks come from the SAME paged lenzo source the "Show more" button
- * uses, so page 2 continues exactly where page 1 stopped. If lenzo is
- * down, the fan-out search (engine fallbacks) still fills the page —
- * just without a continuation.
+ * Primary path: lenzo `/api/spotify/artist` — ONE request with the
+ * official biography, verified flag, avatar + header, monthly
+ * listeners + followers + top cities, the Artist Pick, top tracks
+ * WITH playcounts, popular releases, latest release and fans-also-
+ * like (all cached 1h on their side). The paged catalogue source
+ * still provides the continuation rows beyond the top tracks.
  *
- * The artist PHOTO is resolved from real artist-portrait sources in
- * priority order — search-result avatar rows whose name matches
- * (lenzo/engine artist sections carry Spotify `ab676161` avatars),
- * then the Deezer artist portrait from the bio endpoint — never a
- * track/album cover.
+ * Fallback path (profile unavailable): the fan-out search + bio
+ * endpoint + name-matched avatar resolution.
  */
+
+const SPOTIFY_ID = /^[A-Za-z0-9]{22}$/;
 
 /** Album-cover images (ab67616d) must never pose as an artist portrait. */
 function looksLikeArtistAvatar(url: string | undefined): boolean {
@@ -27,7 +28,30 @@ function looksLikeArtistAvatar(url: string | undefined): boolean {
   return !/i\.scdn\.co\/image\/ab67616d/.test(url);
 }
 
-/** Exact play counts for the first few tracks, capped so a slow lenzo never holds the page. */
+function appAlbumKey(title: string, artistName: string): string {
+  return `al_${slug(`${title}-${artistName}`)}`;
+}
+
+function releaseToAlbum(r: { name?: string; type?: string; year?: number; releaseDate?: string; trackCount?: number | null; cover?: string }, artistName: string, artistKey: string): Album | null {
+  if (!r.name) return null;
+  const rawType = String(r.type ?? "").toLowerCase();
+  const type = rawType === "single" || rawType === "ep" || rawType === "compilation" ? rawType : "album";
+  return {
+    id: appAlbumKey(r.name, artistName),
+    title: r.name,
+    artist: artistName,
+    artistId: artistKey,
+    artwork: r.cover || "",
+    year: r.year,
+    type,
+    releaseDate: r.releaseDate,
+    trackCount: r.trackCount ?? 0,
+    duration: 0,
+    source: "spotify",
+  };
+}
+
+/** Exact play counts for the first few fallback-path tracks, capped so a slow lenzo never holds the page. */
 async function playCountsFor(tracks: Track[], count = 5): Promise<Record<string, number>> {
   const out: Record<string, number> = {};
   const targets = tracks.filter((t) => /^tr_sp_/.test(t.id) && t.providerId).slice(0, count);
@@ -41,9 +65,7 @@ async function playCountsFor(tracks: Track[], count = 5): Promise<Record<string,
   for (const r of results) {
     if (r.status !== "fulfilled" || !r.value.meta?.playCount) continue;
     out[r.value.t.id] = r.value.meta.playCount;
-    // Fold exact dates / track numbers the cheap way while we are here.
     if (r.value.meta.releaseDate) r.value.t.releaseDate = r.value.meta.releaseDate;
-    if (r.value.meta.trackNumber) (r.value.t as Track & { trackNumber?: number }).trackNumber = r.value.meta.trackNumber;
   }
   return out;
 }
@@ -51,18 +73,124 @@ async function playCountsFor(tracks: Track[], count = 5): Promise<Record<string,
 export async function GET(_request: Request, ctx: RouteContext<"/api/music/artist/[id]">) {
   const { id } = await ctx.params;
   const name = decodeURIComponent(id.startsWith("ar_") ? id.slice(3) : id).replace(/-/g, " ");
+  const nameSlug = slug(name);
+  const expectedId = id.startsWith("ar_") ? id : `ar_${slug(id)}`;
 
   try {
-    const [lookup, bio, avatarSearch] = await Promise.all([
+    // ---- Resolve the Spotify artist id (profile endpoint needs it) ----
+    let spotifyId: string | null = null;
+    const bare = id.startsWith("ar_sp_") ? id.slice(6) : id;
+    if (SPOTIFY_ID.test(bare)) {
+      spotifyId = bare;
+    } else if (name) {
+      const rows = await lenzoSearch(name, 6)
+        .then((r) => r.artists)
+        .catch(() => []);
+      // lenzoSearch rows are app-mapped (`ar_sp_<id>`) — strip back to the raw id.
+      spotifyId = rows.find((a) => slug(a.name) === nameSlug && a.id)?.id.replace(/^ar_sp_/, "") || null;
+    }
+
+    const profile = spotifyId ? await lenzoArtistProfile(spotifyId) : null;
+
+    if (profile) {
+      const artistName = profile.name;
+      const artistKey = `ar_${slug(artistName)}`;
+      const topTracks: Track[] = (profile.topTracks ?? [])
+        .filter((t) => t.id && t.title)
+        .map((t) => ({
+          id: `tr_sp_${t.id}`,
+          title: t.title,
+          artist: t.artist || artistName,
+          artistId: artistKey,
+          album: undefined,
+          albumId: t.albumId || undefined,
+          duration: t.durationMs ? Math.round(t.durationMs / 1000) : 0,
+          artwork: t.cover || "",
+          source: "spotify",
+          url: t.url || `https://open.spotify.com/track/${t.id}`,
+          providerId: t.id,
+          explicit: t.explicit || undefined,
+        } satisfies Track));
+      const playCounts: Record<string, number> = {};
+      for (const t of profile.topTracks ?? []) {
+        const pc = typeof t.playcount === "string" ? parseInt(t.playcount.replace(/[^\d]/g, ""), 10) : typeof t.playcount === "number" ? t.playcount : 0;
+        if (Number.isFinite(pc) && pc > 0) playCounts[`tr_sp_${t.id}`] = pc;
+      }
+
+      // Continuation rows from the paged catalogue source (deep catalog
+      // beyond the 10 top tracks) — deduped against the top tracks.
+      let extra: Track[] = [];
+      let hasMore = false;
+      let nextOffset: number | null = null;
+      try {
+        const page = await artistTracksPage(name, 0, 25);
+        const seen = new Set(topTracks.map((t) => t.id));
+        extra = page.tracks.filter((t) => !seen.has(t.id));
+        hasMore = page.hasMore;
+        nextOffset = page.nextOffset;
+      } catch {
+        /* continuation unavailable — top tracks still serve */
+      }
+
+      const seenAlbum = new Set<string>();
+      const albums: Album[] = [];
+      for (const r of [profile.latestRelease, ...(profile.popularReleases ?? [])]) {
+        if (!r?.name) continue;
+        const al = releaseToAlbum(r, artistName, artistKey);
+        if (!al || seenAlbum.has(al.id)) continue;
+        seenAlbum.add(al.id);
+        albums.push(al);
+      }
+
+      const related: Artist[] = (profile.fansAlsoLike ?? [])
+        .filter((a) => a?.id && a?.name)
+        .map((a) => ({
+          id: `ar_${slug(a.name)}`,
+          name: a.name,
+          image: a.image || "",
+          source: "spotify" as const,
+          url: a.url,
+        }));
+
+      return NextResponse.json({
+        artist: {
+          id: expectedId,
+          name: artistName,
+          image: profile.avatar || "",
+          verified: profile.verified || undefined,
+          bio: profile.biography || undefined,
+          source: "spotify",
+          url: profile.artistId ? `https://open.spotify.com/artist/${profile.artistId}` : undefined,
+        },
+        profile: {
+          source: "spotify",
+          monthlyListeners: profile.stats?.monthlyListeners,
+          followers: profile.stats?.followers,
+          worldRank: profile.stats?.worldRank || undefined,
+          topCities: (profile.stats?.topCities ?? []).slice(0, 5),
+          externalLinks: profile.externalLinks ?? undefined,
+          header: profile.header || undefined,
+        },
+        pick: profile.pick ?? null,
+        latestRelease: profile.latestRelease
+          ? releaseToAlbum(profile.latestRelease, artistName, artistKey)
+          : null,
+        topTracks,
+        tracks: [...topTracks, ...extra],
+        albums,
+        related,
+        playCounts,
+        hasMore,
+        nextOffset,
+      });
+    }
+
+    // ---- Fallback path: fan-out search + bio + avatar resolution ----
+    const [lookup, bio] = await Promise.all([
       lookupArtist(name),
       lenzoArtistBio(name).catch(() => null),
-      lenzoSearch(name, 6)
-        .then((r) => r.artists)
-        .catch(() => []),
     ]);
 
-    const nameSlug = slug(name);
-    const expectedId = id.startsWith("ar_") ? id : `ar_${slug(id)}`;
     const artist =
       lookup.artists.find((a) => a.id === expectedId) ??
       lookup.artists.find((a) => slug(a.name) === nameSlug) ??
@@ -72,7 +200,10 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
     // Real artist portrait: name-matched avatar row (lenzo/engine artist
     // sections carry genuine Spotify artist photos) → Deezer portrait from
     // the bio endpoint → whatever the catalogue row had.
-    const avatarRow = avatarSearch.find((a) => slug(a.name) === nameSlug && looksLikeArtistAvatar(a.image))
+    const avatarRows = await lenzoSearch(name, 6)
+      .then((r) => r.artists)
+      .catch(() => []);
+    const avatarRow = avatarRows.find((a) => slug(a.name) === nameSlug && looksLikeArtistAvatar(a.image))
       ?? lookup.artists.find((a) => slug(a.name) === nameSlug && looksLikeArtistAvatar(a.image));
     const image =
       avatarRow?.image ||
@@ -81,11 +212,9 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
       artist?.image ||
       "";
 
-    const card = artist
+    const card: Artist | null = artist
       ? {
           ...artist,
-          // The app-key `ar_<slug>` stays canonical (session follow state and
-          // every in-app link use it); only the display data is upgraded.
           id: artist.id === expectedId ? artist.id : expectedId,
           image,
           verified: artist.verified,
@@ -95,8 +224,6 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
       : null;
 
     const related = lookup.artists.filter((a) => a.id !== artist?.id).slice(0, 12);
-    // Spotify presents an artist's discography newest-first; search results
-    // arrive in relevance order, which scatters releases unpredictably.
     const ownAlbums = lookup.albums
       .filter((a) => a.artistId === artist?.id || slug(a.artist.split(",")[0]) === slug(name))
       .sort(
@@ -106,7 +233,7 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
           a.title.localeCompare(b.title)
       );
 
-    let tracks: Awaited<ReturnType<typeof artistTracksPage>>["tracks"] = [];
+    let tracks: Track[] = [];
     let hasMore = false;
     let nextOffset: number | null = null;
     try {
@@ -115,8 +242,6 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
       hasMore = page.hasMore;
       nextOffset = page.nextOffset;
     } catch {
-      // lenzo paging unavailable — fall back to the merged fan-out rows
-      // so the page still renders; continuation stays disabled.
       tracks = lookup.tracks.filter(
         (t) => (artist && t.artistId === artist?.id) || slug(t.artist.split(",")[0]) === slug(name)
       );
@@ -128,15 +253,18 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
     return NextResponse.json({
       artist: card,
       profile: {
-        banner: bio?.banner || undefined,
-        website: bio?.website || undefined,
-        country: bio?.country || undefined,
-        artistType: bio?.artistType || undefined,
-        formedYear: bio?.formedYear || undefined,
-        genres: bio?.genres || undefined,
-        fans: bio?.fans || undefined,
-        deezerAlbums: bio?.deezerAlbums || undefined,
+        source: "bio",
+        monthlyListeners: bio?.spotifyMonthlyListeners,
+        followers: bio?.spotifyFollowers ?? bio?.fans,
+        country: bio?.country,
+        artistType: bio?.artistType,
+        formedYear: bio?.formedYear,
+        genres: bio?.genres,
+        externalLinks: bio?.socialLinks,
+        header: bio?.banner || undefined,
       },
+      pick: null,
+      latestRelease: ownAlbums[0] ?? null,
       tracks,
       albums: ownAlbums,
       related,

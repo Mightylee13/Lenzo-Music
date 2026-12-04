@@ -8,6 +8,7 @@ import TrackList from "@/components/tracks/TrackList";
 import ArtistHero from "@/components/artist/ArtistHero";
 import PopularTracks from "@/components/artist/PopularTracks";
 import NewReleaseBanner from "@/components/artist/NewReleaseBanner";
+import ArtistPick, { type ArtistPickData } from "@/components/artist/ArtistPick";
 import Discography from "@/components/artist/Discography";
 import ArtistAbout, { type ArtistProfile } from "@/components/artist/ArtistAbout";
 import FansAlsoLike from "@/components/artist/FansAlsoLike";
@@ -20,6 +21,8 @@ import type { Album, Artist, Track } from "@/types";
 type Payload = {
   artist: Artist | null;
   profile?: ArtistProfile;
+  pick?: ArtistPickData | null;
+  latestRelease?: Album | null;
   tracks: Track[];
   albums: Album[];
   related: Artist[];
@@ -27,15 +30,6 @@ type Payload = {
   hasMore?: boolean;
   nextOffset?: number | null;
 };
-
-/** Exact date only — a year alone must never badge a release as new. */
-function isRecentRelease(album: Album | undefined): boolean {
-  if (!album?.releaseDate || !/^\d{4}-\d{2}-\d{2}/.test(album.releaseDate)) return false;
-  const then = new Date(album.releaseDate).getTime();
-  if (!Number.isFinite(then)) return false;
-  const days = (Date.now() - then) / 86_400_000;
-  return days >= 0 && days <= 150;
-}
 
 export default function ArtistPage() {
   const params = useParams<{ id: string }>();
@@ -96,8 +90,8 @@ export default function ArtistPage() {
   const albums = data?.albums ?? [];
   const related = data?.related ?? [];
 
-  // Featured appearances: rows kept by the paged source where the artist is
-  // credited but NOT the primary artist.
+  // Featured appearances: rows where the artist is credited but NOT the
+  // primary artist (the paged source keeps featured-credit rows).
   const featuring = useMemo(() => {
     if (!artist) return [];
     const key = slug(artist.name);
@@ -107,18 +101,17 @@ export default function ArtistPage() {
     });
   }, [artist, allTracks]);
 
-  const newRelease = isRecentRelease(albums[0]) ? albums[0] : undefined;
-
   if (loading)
     return (
       <div className="animate-fade-in">
         <div className="-mx-4 -mt-4 md:-mx-6 md:-mt-6">
           <div className="aspect-square w-full animate-pulse bg-white/4 md:aspect-[21/9]" />
         </div>
-        <div className="mt-5 flex gap-2.5 px-1">
-          <div className="h-11 w-28 animate-pulse rounded-pill bg-white/6" />
-          <div className="size-11 animate-pulse rounded-full bg-white/6" />
-          <div className="h-11 w-24 animate-pulse rounded-pill bg-white/6" />
+        <div className="mt-5 flex items-center gap-2.5 px-1">
+          <div className="size-11 animate-pulse rounded-lg bg-white/6" />
+          <div className="h-9 w-24 animate-pulse rounded-pill bg-white/6" />
+          <div className="flex-1" />
+          <div className="size-14 animate-pulse rounded-full bg-white/6" />
         </div>
         <div className="mt-7 space-y-3">
           {[0, 1, 2, 3].map((i) => (
@@ -166,8 +159,9 @@ export default function ArtistPage() {
     <div className="flex flex-col gap-7 animate-fade-in">
       <ArtistHero
         artist={artist}
-        followers={data?.profile?.fans}
-        banner={data?.profile?.banner}
+        monthlyListeners={data?.profile?.monthlyListeners}
+        followers={data?.profile?.followers}
+        latest={data?.latestRelease ?? null}
         trackCount={allTracks.length}
         onPlay={() => usePlayerStore.getState().playQueue(allTracks, 0)}
         onShuffle={() => {
@@ -178,7 +172,7 @@ export default function ArtistPage() {
         }}
       />
 
-      {newRelease && <NewReleaseBanner album={newRelease} />}
+      {data?.latestRelease && <NewReleaseBanner album={data.latestRelease} />}
 
       {allTracks.length > 0 && (
         <PopularTracks
@@ -190,6 +184,8 @@ export default function ArtistPage() {
         />
       )}
 
+      {data?.pick?.title && <ArtistPick pick={data.pick} artistName={artist.name} />}
+
       {albums.length > 0 && <Discography albums={albums} />}
 
       {featuring.length > 0 && (
@@ -199,7 +195,7 @@ export default function ArtistPage() {
         </section>
       )}
 
-      <ArtistAbout artist={artist} profile={data?.profile} bio={artist.bio} />
+      <ArtistAbout artist={artist} profile={data?.profile} />
 
       <FansAlsoLike related={related} />
 

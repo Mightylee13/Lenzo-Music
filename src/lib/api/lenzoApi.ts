@@ -251,13 +251,117 @@ export async function lenzoLyrics(title: string, artist: string): Promise<LenzoL
 }
 
 /* ============================================================
-   ARTIST BIO — lenzo /api/music/artist-bio (TheAudioDB →
-   Wikipedia fallback, plus genre and Deezer stats)
+   ARTIST PROFILE — lenzo /api/spotify/artist: everything Spotify
+   shows on an artist profile in one request (web-player API):
+   official biography + social links, the Artist Pick, follower +
+   monthly-listener counts, world rank + top cities, avatar +
+   header images, top tracks with playcounts, popular releases,
+   latest release, fans-also-like. Cached 1 hour per artist on
+   their side. Accepts an artist URL/id or a track URL/id.
+   ============================================================ */
+
+export interface LenzoArtistPick {
+  type?: string;
+  kind?: string;
+  title?: string;
+  subtitle?: string;
+  comment?: string;
+  id?: string;
+  url?: string;
+  image?: string;
+}
+
+export interface LenzoRelease {
+  id?: string;
+  name?: string;
+  type?: string;
+  year?: number;
+  releaseDate?: string;
+  label?: string | null;
+  trackCount?: number | null;
+  cover?: string;
+  url?: string;
+}
+
+export interface LenzoArtistProfile {
+  artistId: string;
+  name: string;
+  verified: boolean;
+  avatar?: string;
+  header?: string;
+  biography?: string;
+  externalLinks?: { name: string; url: string }[];
+  pick?: LenzoArtistPick | null;
+  stats?: {
+    followers?: number;
+    monthlyListeners?: number;
+    worldRank?: number;
+    topCities?: { city: string; country: string; listeners: number }[];
+  };
+  topTracks?: {
+    id: string;
+    title: string;
+    artist: string;
+    albumId?: string;
+    durationMs?: number;
+    explicit?: boolean;
+    playcount?: number | string;
+    cover?: string;
+    url?: string;
+  }[];
+  popularReleases?: LenzoRelease[];
+  latestRelease?: LenzoRelease | null;
+  appearsOn?: LenzoRelease[];
+  fansAlsoLike?: { id: string; name: string; image?: string; url?: string }[];
+}
+
+/** Lenzo release dates arrive non-padded ("2025-3-31") — normalise or drop. */
+function padLenzoDate(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(value.trim());
+  if (m) {
+    const [, y, mo, d] = m;
+    return `${y}-${mo.padStart(2, "0")}-${d.padStart(2, "0")}`;
+  }
+  return undefined;
+}
+
+function mapLenzoRelease(r: LenzoRelease): LenzoRelease {
+  return { ...r, releaseDate: padLenzoDate(r.releaseDate) };
+}
+
+/** Full Spotify artist profile. Null on any failure so callers can fall back. */
+export async function lenzoArtistProfile(artistIdOrUrl: string): Promise<LenzoArtistProfile | null> {
+  const key = String(artistIdOrUrl || "").trim();
+  if (!key || !/^[A-Za-z0-9:/.\-?=&]{10,120}$/.test(key)) return null;
+  try {
+    const url = `${LENZO_API_BASE}/api/spotify/artist?url=${encodeURIComponent(key)}`;
+    const payload = await fetchJson<{ result?: LenzoArtistProfile } & Partial<LenzoArtistProfile>>(url, 15000);
+    const r = (payload?.result ?? (payload as unknown)) as LenzoArtistProfile;
+    if (!r?.artistId || !r?.name) return null;
+    return {
+      ...r,
+      pick: r.pick ? { ...r.pick, image: r.pick.image || undefined } : null,
+      latestRelease: r.latestRelease ? mapLenzoRelease(r.latestRelease) : null,
+      popularReleases: (r.popularReleases ?? []).filter((x) => x && x.name).map(mapLenzoRelease),
+      appearsOn: (r.appearsOn ?? []).filter((x) => x && x.name).map(mapLenzoRelease),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/* ============================================================
+   ARTIST BIO — lenzo /api/music/artist-bio (now anchored on the
+   OFFICIAL Spotify biography, with real follower + monthly-listener
+   counts and social links; Deezer/MusicBrainz fill the rest)
    ============================================================ */
 
 export interface LenzoArtistBio {
   name: string;
   biography: string;
+  /** "spotify" when the official profile bio came through. */
+  biographySource?: string;
   genre?: string;
   thumbnail?: string;
   /** Artist photo from Deezer (real artist portrait, 500x500). */
@@ -272,6 +376,11 @@ export interface LenzoArtistBio {
   /** Deezer fan count — a real, live follower-style statistic. */
   fans?: number;
   deezerAlbums?: number;
+  spotifyUrl?: string;
+  /** Real Spotify counts (name lookup). */
+  spotifyFollowers?: number;
+  spotifyMonthlyListeners?: number;
+  socialLinks?: { name: string; url: string }[];
 }
 
 /** In-process memo (30 min) so artist page views don't re-hit the API. */
@@ -289,6 +398,7 @@ export async function lenzoArtistBio(name: string): Promise<LenzoArtistBio | nul
       result?: {
         name?: string | null;
         biography?: string | null;
+        biographySource?: string | null;
         genre?: string | null;
         thumbnail?: string | null;
         banner?: string | null;
@@ -297,6 +407,10 @@ export async function lenzoArtistBio(name: string): Promise<LenzoArtistBio | nul
         artistType?: string | null;
         formedYear?: number | null;
         genres?: string[] | null;
+        spotifyUrl?: string | null;
+        spotifyFollowers?: number | null;
+        spotifyMonthlyListeners?: number | null;
+        socialLinks?: { name?: string | null; url?: string | null }[] | null;
         deezer?: { fans?: number | null; albums?: number | null; picture?: string | null } | null;
       };
     }>(url, 12000);
@@ -311,6 +425,7 @@ export async function lenzoArtistBio(name: string): Promise<LenzoArtistBio | nul
         ? {
             name: r?.name || name,
             biography: biography || "",
+            biographySource: r?.biographySource || undefined,
             genre: r?.genre || undefined,
             thumbnail,
             deezerPicture,
@@ -322,6 +437,16 @@ export async function lenzoArtistBio(name: string): Promise<LenzoArtistBio | nul
             genres: Array.isArray(r?.genres) ? r.genres.filter((g): g is string => Boolean(g)).slice(0, 4) : undefined,
             fans: typeof r?.deezer?.fans === "number" && r.deezer.fans > 0 ? r.deezer.fans : undefined,
             deezerAlbums: typeof r?.deezer?.albums === "number" && r.deezer.albums > 0 ? r.deezer.albums : undefined,
+            spotifyUrl: r?.spotifyUrl || undefined,
+            spotifyFollowers: typeof r?.spotifyFollowers === "number" && r.spotifyFollowers > 0 ? r.spotifyFollowers : undefined,
+            spotifyMonthlyListeners:
+              typeof r?.spotifyMonthlyListeners === "number" && r.spotifyMonthlyListeners > 0 ? r.spotifyMonthlyListeners : undefined,
+            socialLinks: Array.isArray(r?.socialLinks)
+              ? r.socialLinks
+                  .filter((l): l is { name: string; url: string } => Boolean(l?.url))
+                  .map((l) => ({ name: l.name || "Link", url: l.url }))
+                  .slice(0, 6)
+              : undefined,
           }
         : null;
     bioMemo.set(key, { value, expires: Date.now() + 30 * 60 * 1000 });

@@ -1,82 +1,120 @@
 "use client";
 
 import { useState } from "react";
-import { ExternalLink } from "lucide-react";
+import { BadgeCheck, Heart, MapPin } from "lucide-react";
 import Artwork from "@/components/ui/Artwork";
 import { formatCount } from "@/lib/client/fetcher";
+import { useSession } from "@/lib/store/session";
+import { useUi } from "@/lib/store/ui";
 import type { Artist } from "@/types";
 
 export interface ArtistProfile {
-  banner?: string;
-  website?: string;
+  source?: string;
+  monthlyListeners?: number;
+  followers?: number;
+  worldRank?: number;
+  topCities?: { city: string; country: string; listeners: number }[];
+  externalLinks?: { name: string; url: string }[];
+  header?: string;
   country?: string;
   artistType?: string;
   formedYear?: number;
   genres?: string[];
-  fans?: number;
-  deezerAlbums?: number;
 }
 
 /**
- * About the artist: big photograph with a dark overlay, expandable biography
- * (short first, Show more reveals the rest) and only the statistics the
- * data sources genuinely report — never invented numbers.
+ * About the artist, Spotify-style: rounded card, inset photo, name +
+ * verified badge + Follow, monthly listeners, expandable biography and the
+ * social links the profile reports. Only real numbers, never invented.
  */
-export default function ArtistAbout({ artist, profile, bio }: { artist: Artist; profile?: ArtistProfile; bio?: string }) {
+export default function ArtistAbout({ artist, profile }: { artist: Artist; profile?: ArtistProfile }) {
+  const session = useSession();
+  const following = session.isFollowingArtist(artist.id);
   const [expanded, setExpanded] = useState(false);
+  const bio = artist.bio;
 
-  const stats: string[] = [];
-  if (profile?.fans !== undefined) stats.push(`${formatCount(profile.fans)} followers`);
-  if (profile?.country) stats.push(profile.country);
-  if (profile?.artistType) stats.push(profile.artistType);
-  if (profile?.formedYear) stats.push(`Active since ${profile.formedYear}`);
-  if (profile?.deezerAlbums) stats.push(`${profile.deezerAlbums} releases on Deezer`);
-  if (profile?.genres?.length) stats.push(profile.genres.join(", "));
-  if (artist.genre && !profile?.genres?.length) stats.push(artist.genre);
+  const listeners =
+    profile?.monthlyListeners !== undefined
+      ? `${formatCount(profile.monthlyListeners)} monthly listeners`
+      : profile?.followers !== undefined
+        ? `${formatCount(profile.followers)} followers`
+        : undefined;
 
-  const hasContent = Boolean(bio || stats.length || profile?.website);
+  const cities = (profile?.topCities ?? []).slice(0, 3).map((c) => c.city);
+  const links = (profile?.externalLinks ?? []).filter((l) => l?.url).slice(0, 5);
 
   return (
-    <section className="overflow-hidden rounded-card">
-      <div className="relative">
+    <section className="overflow-hidden rounded-card bg-card/70">
+      <div className="p-3 pb-0">
         <Artwork
-          src={profile?.banner || artist.image}
+          src={profile?.header || artist.image}
           seed={artist.id}
           label={artist.name}
           alt=""
-          className="h-44 w-full object-cover md:h-56"
+          className="h-44 w-full rounded-xl object-cover md:h-56"
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/45 to-black/25" />
-        <p className="absolute left-4 top-3 text-[11px] font-bold uppercase tracking-[0.14em] text-white/75">About</p>
-        <div className="absolute inset-x-0 bottom-0 p-4">
-          {stats.length > 0 && <p className="text-xs font-semibold text-white/85">{stats.join(" · ")}</p>}
-        </div>
       </div>
-      {hasContent && (
-        <div className="bg-card/60 p-4">
-          {bio && (
-            <>
-              <p className={`whitespace-pre-line text-sm leading-relaxed text-muted ${expanded ? "" : "line-clamp-4"}`}>{bio}</p>
-              {bio.length > 260 && (
-                <button type="button" onClick={() => setExpanded((v) => !v)} className="mt-1.5 text-xs font-bold text-cyan hover:underline">
-                  {expanded ? "Show less" : "Show more"}
-                </button>
-              )}
-            </>
-          )}
-          {profile?.website && (
-            <a
-              href={profile.website}
-              target="_blank"
-              rel="noreferrer noopener"
-              className="mt-3 inline-flex items-center gap-1.5 text-xs font-bold text-cyan hover:underline"
+      <div className="p-4">
+        <div className="flex items-center gap-2">
+          <h3 className="flex min-w-0 items-center gap-1.5 text-lg font-extrabold text-ink">
+            <span className="truncate">{artist.name}</span>
+            {artist.verified && <BadgeCheck className="size-4 shrink-0 text-cyan" />}
+          </h3>
+          {session.user && (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await session.toggleFollowArtist(artist);
+                  useUi.getState().showToast(following ? `Unfollowed ${artist.name}` : `Following ${artist.name}`, "success");
+                } catch (err) {
+                  useUi.getState().showToast(err instanceof Error ? err.message : "Sign in first", "error");
+                }
+              }}
+              className={`ml-auto flex shrink-0 items-center gap-1.5 rounded-pill border px-3.5 py-1.5 text-xs font-bold transition ${
+                following ? "border-electric bg-electric/12 text-cyan" : "border-hairline text-ink hover:bg-white/6"
+              }`}
             >
-              {profile.website.replace(/^https?:\/\//, "").replace(/\/$/, "")}
-              <ExternalLink className="size-3.5" />
-            </a>
+              <Heart className={`size-3.5 ${following ? "fill-current" : ""}`} />
+              {following ? "Following" : "Follow"}
+            </button>
           )}
         </div>
-      )}
+
+        {listeners && <p className="mt-1 text-xs font-semibold text-muted">{listeners}</p>}
+        {cities.length > 0 && (
+          <p className="mt-1 flex items-center gap-1 text-[11px] text-faint">
+            <MapPin className="size-3" /> Top cities: {cities.join(", ")}
+          </p>
+        )}
+
+        {bio && (
+          <>
+            <p className={`mt-3 whitespace-pre-line text-sm leading-relaxed text-muted ${expanded ? "" : "line-clamp-3"}`}>{bio}</p>
+            {bio.length > 220 && (
+              <button type="button" onClick={() => setExpanded((v) => !v)} className="mt-1 text-xs font-bold text-cyan hover:underline">
+                {expanded ? "Show less" : "Show more"}
+              </button>
+            )}
+          </>
+        )}
+
+        {links.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {links.map((l) => (
+              <a
+                key={l.url}
+                href={l.url}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="rounded-pill bg-white/6 px-3 py-1.5 text-[11px] font-bold text-muted transition hover:bg-white/10 hover:text-ink"
+              >
+                {l.name.replace(/[_-]/g, " ")}
+              </a>
+            ))}
+          </div>
+        )}
+      </div>
     </section>
   );
 }

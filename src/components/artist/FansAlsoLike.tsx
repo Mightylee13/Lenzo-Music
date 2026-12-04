@@ -10,7 +10,7 @@ export default function FansAlsoLike({ related }: { related: Artist[] }) {
   if (related.length === 0) return null;
   return (
     <section>
-      <h2 className="mb-3 text-lg font-bold text-ink">Fans also like</h2>
+      <h2 className="mb-3 text-lg font-bold text-ink">Fans Also Like</h2>
       <div className="hide-scrollbar -mx-1 flex gap-4 overflow-x-auto px-1 pb-1">
         {related.slice(0, 12).map((a) => (
           <Link key={a.id} href={`/artists/${encodeURIComponent(a.id)}`} className="w-16 shrink-0 text-center md:w-20">
