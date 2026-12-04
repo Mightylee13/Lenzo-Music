@@ -382,13 +382,13 @@ function SearchResultsView({ results, query, tracks }: { results: SearchResults;
   const q = query.trim();
 
   // Spotify-style subtitles: what a thing IS first (Song/Album/EP/Single/
-  // Artist/Playlist), "New · " in front when it dropped recently. The
-  // engine often gives a year-only date ("2026") — count that as new too.
+  // Artist/Playlist), "New · " in front when it dropped recently — within
+  // ~2.5 months. Year-only dates (the engine's granularity) count only
+  // during the year's first window, never all year.
   const isNew = (iso?: string) => {
     if (!iso) return false;
-    if (/^\d{4}$/.test(iso)) return Number(iso) === new Date().getFullYear();
-    const then = Date.parse(iso);
-    return Number.isFinite(then) && Date.now() - then < 28 * 864e5;
+    const then = /^\d{4}$/.test(iso) ? Date.parse(`${iso}-01-01T00:00:00Z`) : Date.parse(iso);
+    return Number.isFinite(then) && Date.now() - then <= 75 * 864e5;
   };
 
   // Same scoring idea as the server: exact match > includes > loose.

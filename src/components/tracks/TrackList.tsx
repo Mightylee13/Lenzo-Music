@@ -19,6 +19,18 @@ import type { Track } from "@/types";
    desktop; current track gets an equalizer accent.
    ============================================================ */
 
+// "New" marks genuinely fresh drops: a dated release within ~2.5 months.
+// Year-only dates (the engine's granularity) count only during the year's
+// first window — a January drop must not badge "New" all year.
+const NEW_WINDOW_MS = 75 * 24 * 60 * 60 * 1000;
+function isNewRelease(releaseDate: string | undefined): boolean {
+  if (!releaseDate) return false;
+  const then = /^\d{4}$/.test(releaseDate)
+    ? Date.parse(`${releaseDate}-01-01T00:00:00Z`)
+    : Date.parse(releaseDate);
+  return Number.isFinite(then) && Date.now() - then <= NEW_WINDOW_MS;
+}
+
 export function Equalizer() {
   return (
     <span className="flex h-3.5 items-end gap-[2px]" aria-hidden>
@@ -199,12 +211,14 @@ export default function TrackList({
                 className="flex min-w-0 items-center gap-3 text-left"
               >
                 <Artwork src={track.artwork} seed={track.id} label={track.title} alt="" className="size-11 shrink-0 rounded-lg object-cover" />
-                <span className="min-w-0">
-                  <span className={`block truncate text-sm font-semibold ${isCurrent ? "text-cyan" : "text-ink"}`}>
-                    {track.title}
-                    {track.explicit && <span className="ml-1.5 rounded bg-white/10 px-1 text-[10px] font-bold text-muted">E</span>}
-                    {track.releaseDate?.startsWith(String(new Date().getFullYear())) && (
-                      <span className="ml-1.5 rounded bg-cyan/15 px-1 text-[10px] font-extrabold uppercase tracking-wide text-cyan">New</span>
+                <span className="flex min-w-0 flex-col">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className={`min-w-0 truncate text-sm font-semibold ${isCurrent ? "text-cyan" : "text-ink"}`}>
+                      {track.title}
+                    </span>
+                    {track.explicit && <span className="shrink-0 rounded bg-white/10 px-1 text-[10px] font-bold text-muted">E</span>}
+                    {isNewRelease(track.releaseDate) && (
+                      <span className="shrink-0 rounded bg-cyan/15 px-1 text-[10px] font-extrabold uppercase tracking-wide text-cyan">New</span>
                     )}
                   </span>
                   <span className="block truncate text-xs text-muted">

@@ -37,7 +37,16 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/artis
         : artist;
 
     const related = lookup.artists.filter((a) => a.id !== artist?.id).slice(0, 12);
-    const ownAlbums = lookup.albums.filter((a) => a.artistId === artist?.id || slug(a.artist.split(",")[0]) === slug(name));
+    // Spotify presents an artist's discography newest-first; search results
+    // arrive in relevance order, which scatters releases unpredictably.
+    const ownAlbums = lookup.albums
+      .filter((a) => a.artistId === artist?.id || slug(a.artist.split(",")[0]) === slug(name))
+      .sort(
+        (a, b) =>
+          (b.year ?? 0) - (a.year ?? 0) ||
+          (b.releaseDate ?? "").localeCompare(a.releaseDate ?? "") ||
+          a.title.localeCompare(b.title)
+      );
 
     let tracks: Awaited<ReturnType<typeof artistTracksPage>>["tracks"] = [];
     let hasMore = false;

@@ -272,7 +272,9 @@ export default function ArtistPage() {
 
       {albums.length > 0 && (
         <section>
-          <h2 className="mb-3 text-lg font-bold text-ink">Albums & singles</h2>
+          <h2 className="mb-3 text-lg font-bold text-ink">
+            Albums & singles{albums.length > 1 ? ` · ${albums.length}` : ""}
+          </h2>
           <div className="hide-scrollbar -mx-1 flex snap-x gap-3 overflow-x-auto px-1 pb-1">
             {albums.slice(0, 20).map((al) => (
               <Link key={al.id} href={`/albums/${al.id}`} className="w-24 shrink-0 snap-start text-left md:w-28">
