@@ -53,3 +53,4 @@ dev3100.log
 *.log.local
 
 .vercel
+.tmp-*
