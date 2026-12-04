@@ -190,8 +190,8 @@ function kickStream(el: HTMLAudioElement, position: number, thenPlay: boolean): 
 function memoKey(track: Track): string {
   return `${track.id}:q${getAudioQuality()}`;
 }
-let preloadEl: HTMLAudioElement | null = null;
 let preloadKey: string | null = null;
+let preloadAbort: AbortController | null = null;
 
 /** The identical next-index logic for `next()` and the preloader. */
 function computeNextIndex(state: { queue: Track[]; index: number; shuffle: boolean; repeat: RepeatMode }, auto: boolean): number | null {
@@ -209,17 +209,22 @@ function computeNextIndex(state: { queue: Track[]; index: number; shuffle: boole
 
 function dropPreload() {
   preloadKey = null;
-  if (preloadEl) {
-    preloadEl.removeAttribute("src");
-    preloadEl = null;
+  if (preloadAbort) {
+    preloadAbort.abort();
+    preloadAbort = null;
   }
 }
 
 /**
- * Warm the next track ~20s before the current one ends: resolve it into
- * our cache and let a hidden element pull the audio bytes into the HTTP
- * cache, so switching tracks starts playback instantly. Works with
- * shuffle because it reuses the same next-index logic as `next()`.
+ * Warm the next track ~20s before the current one ends: resolve it and
+ * pull the full audio through the proxy so the service worker stores the
+ * bytes on the device under the track's cache key — switching tracks then
+ * starts from the local copy instantly. Works with shuffle because it
+ * reuses the same next-index logic as `next()`.
+ *
+ * Deliberately a plain fetch, NOT a hidden <audio> element: the app keeps
+ * exactly one media element so iOS attributes the control-center card to
+ * this app (a second element muddies Now Playing ownership on iOS).
  */
 async function maybePreloadNext(): Promise<void> {
   if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
@@ -234,16 +239,23 @@ async function maybePreloadNext(): Promise<void> {
 
   const key = `${state.current?.id ?? ""}::${nextIndex}`;
   if (preloadKey === key) return;
+  dropPreload();
   preloadKey = key;
 
   try {
     const resolved = await resolveAudio(nextTrack, false, { prefetch: true });
-    preloadEl = new Audio();
-    preloadEl.preload = "auto";
-    // Through the proxy so the service worker stores the bytes on the
-    // device while it preloads — the song is cached before it even plays.
-    preloadEl.src = audioSourceFor(resolved, nextTrack);
-    preloadEl.load();
+    const src = audioSourceFor(resolved, nextTrack);
+    if (!src || /^(blob:|data:)/.test(src)) {
+      preloadKey = null;
+      return;
+    }
+    const ctrl = new AbortController();
+    preloadAbort = ctrl;
+    // The SW intercepts range-less stream requests and persists the full
+    // file itself; cancelling our body just frees memory — its own store
+    // keeps running independently (same pattern as cacheTrackAudio).
+    const res = await fetch(src, { signal: ctrl.signal, cache: "no-store" });
+    void res.body?.cancel().catch(() => undefined);
   } catch {
     preloadKey = null; // unresolvable — let the normal skip path handle it
   }
@@ -601,6 +613,58 @@ function updateMediaSession(track: Track, resolved: ResolvedAudio | null) {
   }
 }
 
+/* ---------- last-session persistence ---------- */
+// iOS discards backgrounded PWAs under memory pressure — a cold restart
+// used to lose the song entirely. Persist the playing context so a relaunch
+// comes back paused on the same track at the same position.
+
+const SESSION_KEY = "lenzo-player-session";
+const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_QUEUE_MAX = 150;
+let lastSessionSave = 0;
+
+function saveSessionSnapshot(force = false): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const { current, queue, index, progress } = usePlayerStore.getState();
+    if (!current) {
+      localStorage.removeItem(SESSION_KEY);
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - lastSessionSave < 5000) return;
+    lastSessionSave = now;
+    localStorage.setItem(
+      SESSION_KEY,
+      JSON.stringify({
+        track: current,
+        queue: queue.slice(0, SESSION_QUEUE_MAX),
+        index: Math.min(index, SESSION_QUEUE_MAX - 1),
+        position: Math.max(0, Math.floor(progress || 0)),
+        at: now,
+      }),
+    );
+  } catch {
+    /* private mode / quota — best-effort */
+  }
+}
+
+function loadSessionSnapshot(): { track: Track; queue: Track[]; index: number; position: number } | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const s = JSON.parse(raw) as { track: Track; queue: Track[]; index: number; position: number; at: number };
+    if (!s?.track?.id || !Array.isArray(s.queue) || !s.queue.length) return null;
+    if (!Number.isFinite(s.at) || Date.now() - s.at > SESSION_MAX_AGE_MS) return null;
+    const index = Math.max(0, Math.min(s.index, s.queue.length - 1));
+    const track = s.queue[index]?.id === s.track.id ? s.track : s.queue[index] || s.track;
+    return { track, queue: s.queue, index, position: Math.max(0, Number(s.position) || 0) };
+  } catch {
+    return null;
+  }
+}
+
 async function startTrack(track: Track, queue: Track[], index: number, resumeAt = 0) {
   const token = ++resolveToken;
   const store = usePlayerStore.getState();
@@ -638,6 +702,7 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
     status: "resolving",
     isPlaying: false,
   });
+  saveSessionSnapshot(true);
 
   // Claim the OS now-playing card from the first tap, before the resolve
   // finishes — a late card lets the last music app used keep the control
@@ -801,6 +866,20 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (!el) return;
     el.volume = get().volume;
 
+    // Cold restart: iOS threw the backgrounded PWA away — bring back the
+    // last song (paused, at its last position) so one tap on play resumes.
+    const restored = loadSessionSnapshot();
+    if (restored && !get().current) {
+      set({
+        current: restored.track,
+        queue: restored.queue,
+        index: restored.index,
+        progress: restored.position,
+        status: "paused",
+        isPlaying: false,
+      });
+    }
+
     el.addEventListener("timeupdate", () => {
       if (!usePlayerStore.getState().seeking) {
         set({ progress: el.currentTime });
@@ -809,6 +888,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         const d = Math.round(el.duration);
         if (usePlayerStore.getState().duration !== d) set({ duration: d });
       }
+      saveSessionSnapshot(); // throttled inside
       void maybePreloadNext();
     });
 
@@ -917,6 +997,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // cheap, and the handlers close over getState() only.
     document.addEventListener("visibilitychange", () => {
       installMediaSessionHandlers();
+      // Last reliable moment to snapshot: iOS may discard the app next.
+      if (document.visibilityState === "hidden") saveSessionSnapshot(true);
     });
   },
 
@@ -954,6 +1036,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     userPauseAt = Date.now();
     audio?.pause();
     set({ isPlaying: false, status: "paused" });
+    saveSessionSnapshot(true);
   },
 
   resume: () => {
@@ -961,8 +1044,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (!audio || !state.current) return;
     userPauseAt = 0;
     if (!audio.src) {
-      // Nothing loaded yet (e.g. after a hard refresh) — resolve and play.
-      void startTrack(state.current, state.queue, state.index);
+      // Nothing loaded yet — a hard refresh, or a cold restart restored
+      // the last session paused: resume at the remembered position.
+      void startTrack(state.current, state.queue, state.index, get().progress || 0);
       return;
     }
     const position = audio.currentTime || 0;

@@ -26,7 +26,20 @@ export default function AudioEngine() {
     // suspended by mobile browsers while the page is backgrounded — the
     // control-center play button then silently does nothing until the app
     // is foregrounded again.
-    audio.style.display = "none";
+    // It must also stay RENDERED: WebKit attributes the Now Playing card
+    // to the app that owns the playing element, and a display:none element
+    // can fail that attribution on iOS — the card shows our song's
+    // metadata but tapping it opens whichever app last registered a
+    // session. Keep it on-screen: 1px, transparent, non-interactive.
+    const s = audio.style;
+    s.position = "fixed";
+    s.top = "0";
+    s.left = "0";
+    s.width = "1px";
+    s.height = "1px";
+    s.opacity = "0.01";
+    s.pointerEvents = "none";
+    s.zIndex = "-1";
     document.body.appendChild(audio);
     usePlayerStore.getState().attachAudio(audio);
 

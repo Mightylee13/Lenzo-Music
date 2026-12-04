@@ -439,6 +439,69 @@ export async function engineSearchRaw(query: string, limit = 24, offset = 0): Pr
 /* ---------- app-model mapping (ids match the normalizer schemes so the
    artist/album detail routes resolve engine results without changes) ---------- */
 
+/* ---------- full album tracklist (embed page — no auth, no hash) ---------- */
+
+const ALBUM_TRACKS_TTL_MS = 10 * 60 * 1000;
+const albumTracksCache = new Map<string, { at: number; tracks: EngineTrack[] }>();
+
+/**
+ * A search-derived album grouping only carries the tracks the search
+ * happened to return — a 31-track double album showed 14. Spotify's public
+ * embed page ships the album's COMPLETE tracklist in __NEXT_DATA__ (no
+ * auth, no persisted-query hash, and unlike the /v1 REST endpoints not
+ * rate-limited), so album pages can serve every track in release order.
+ */
+export async function engineAlbumTracks(albumId: string, maxTracks = 150): Promise<EngineTrack[] | null> {
+  if (!/^[0-9A-Za-z]{22}$/.test(albumId)) return null;
+  const cached = albumTracksCache.get(albumId);
+  if (cached && Date.now() - cached.at < ALBUM_TRACKS_TTL_MS) return cached.tracks;
+
+  const html = await (await tf(`https://open.spotify.com/embed/album/${albumId}`, { headers: { "user-agent": UA, "accept-language": "en-US,en;q=0.9" } }, 12000)).text();
+  const match = /<script[^>]+id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/.exec(html);
+  if (!match) return null;
+  let entity: Unknown;
+  try {
+    entity = (JSON.parse(match[1]) as { props?: { pageProps?: { state?: { data?: { entity?: Unknown } } } } })?.props?.pageProps?.state?.data?.entity ?? {};
+  } catch {
+    return null;
+  }
+  const albumName = typeof entity.name === "string" ? entity.name : null;
+  const images = (asRecord(entity.visualIdentity)?.image as Array<{ url?: string; maxWidth?: number }> | undefined) ?? [];
+  const cover = images
+    .filter((i): i is { url: string; maxWidth?: number } => typeof i?.url === "string")
+    .sort((a, b) => (b.maxWidth ?? 0) - (a.maxWidth ?? 0))[0]?.url ?? null;
+  const list = Array.isArray(entity.trackList) ? entity.trackList : [];
+  const yearMatch = typeof entity.releaseDate === "string" ? /^(\d{4})/.exec(entity.releaseDate) : null;
+
+  const tracks: EngineTrack[] = [];
+  for (const item of list) {
+    const n = asRecord(item);
+    if (!n) continue;
+    const id = String(n.uri ?? "").split(":")[2] || null;
+    const title = typeof n.title === "string" ? n.title : null;
+    if (!id || !title) continue;
+    const labels = asRecord(n.contentRatings)?.labels;
+    tracks.push({
+      id,
+      title,
+      artist: typeof n.subtitle === "string" && n.subtitle ? n.subtitle : "Unknown artist",
+      album: albumName,
+      durationMs: Number(n.duration ?? 0) || 0,
+      explicit: n.isExplicit === true || (Array.isArray(labels) && labels.includes("EXPLICIT")),
+      thumb: cover,
+      url: `https://open.spotify.com/track/${id}`,
+      albumType: null,
+      year: yearMatch ? Number(yearMatch[1]) : null,
+    });
+    if (tracks.length >= maxTracks) break;
+  }
+  if (tracks.length) {
+    albumTracksCache.set(albumId, { at: Date.now(), tracks });
+    evictIfNeeded(albumTracksCache);
+  }
+  return tracks.length ? tracks : null;
+}
+
 export function engineTrackToTrack(t: EngineTrack): Track {
   return {
     id: `tr_sp_${t.id}`,

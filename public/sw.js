@@ -23,7 +23,7 @@ const AUDIO_KEY_PREFIX = "/__audio__/";
 const AUDIO_MAX_ENTRIES = 250;
 
 const NAV_CACHE = "lenzo-nav-v1";
-const NAV_MAX_ENTRIES = 300;
+const NAV_MAX_ENTRIES = 60;
 
 /* NO unconditional skipWaiting, NO clients.claim. When a new worker takes
    control mid-session, every in-flight response the previous worker was

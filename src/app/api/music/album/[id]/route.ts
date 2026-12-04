@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { callUpstream } from "@/lib/api/client";
 import { albumsFromTracks, normalizeSpotifyTracks, slug } from "@/lib/api/normalizers";
-import { engineSearchRaw, engineTrackToTrack } from "@/lib/server/spotifyEngine";
+import { engineAlbumTracks, engineSearchRaw, engineTrackToTrack } from "@/lib/server/spotifyEngine";
 import type { Album } from "@/types";
 
 /**
@@ -37,12 +37,16 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/album
   };
 
   let albums: Album[] = [];
+  let nativeAlbumIds = new Map<string, string>();
   const errors: string[] = [];
 
   // Engine first — real catalogue grouping at web-player latency.
   try {
     const found = await engineSearchRaw(query, 30);
     const grouped = albumsFromTracks(found.tracks.map(engineTrackToTrack));
+    // The search window only surfaces a slice of most albums — remember the
+    // real Spotify album id per card so the full tracklist can be pulled below.
+    nativeAlbumIds = new Map(found.albums.map((a) => [`al_${slug(`${a.name}-${a.mainArtist}`)}`, a.id]));
     // Fold the catalogue's real release type/year over the grouped cards.
     const native = found.albums;
     if (native.length) {
@@ -77,6 +81,29 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/album
   if (!album) {
     console.error(`[album] ${id} not found (${errors.join(" | ") || "empty catalogue"})`);
     return NextResponse.json({ error: "Album not found in catalogue" }, { status: 404 });
+  }
+
+  // The search-derived grouping only carries the tracks the search returned
+  // (a 31-track double album showed 14). The card's real Spotify album id
+  // pulls the complete tracklist from the public embed page instead.
+  const spotifyAlbumId = nativeAlbumIds.get(album.id);
+  if (spotifyAlbumId) {
+    try {
+      const full = await engineAlbumTracks(spotifyAlbumId);
+      const mapped = full?.map(engineTrackToTrack) ?? [];
+      if (mapped.length > (album.tracks?.length ?? 0)) {
+        return NextResponse.json({
+          album: {
+            ...album,
+            tracks: mapped,
+            trackCount: mapped.length,
+            duration: mapped.reduce((acc, t) => acc + (t.duration || 0), 0),
+          },
+        });
+      }
+    } catch {
+      /* embed fetch failed — the search-derived list still serves */
+    }
   }
 
   return NextResponse.json({ album });
