@@ -43,6 +43,9 @@ export interface LenzoTrackMeta {
   albumType?: Track["albumType"];
   trackNumber?: number;
   totalTracks?: number;
+  /** Spotify play count (exact integer) when the endpoint reports it. */
+  playCount?: number;
+  durationMs?: number;
 }
 
 /**
@@ -68,7 +71,13 @@ export async function lenzoTrackMeta(trackId: string): Promise<LenzoTrackMeta | 
     if (tn > 0) out.trackNumber = tn;
     const tt = typeof r.totalTracks === "number" ? r.totalTracks : 0;
     if (tt > 0) out.totalTracks = tt;
-    return out.releaseDate || out.albumType ? out : null;
+    // Play count arrives as a numeric string ("30528040"); a plain number is accepted too.
+    const pcRaw = r.playcount ?? r.playCount;
+    const pc = typeof pcRaw === "string" ? parseInt(pcRaw.replace(/[^\d]/g, ""), 10) : typeof pcRaw === "number" ? Math.round(pcRaw) : 0;
+    if (Number.isFinite(pc) && pc > 0) out.playCount = pc;
+    const dm = typeof r.durationMs === "number" ? Math.round(r.durationMs) : 0;
+    if (dm > 0) out.durationMs = dm;
+    return Object.keys(out).length ? out : null;
   } catch {
     return null;
   }
@@ -251,6 +260,18 @@ export interface LenzoArtistBio {
   biography: string;
   genre?: string;
   thumbnail?: string;
+  /** Artist photo from Deezer (real artist portrait, 500x500). */
+  deezerPicture?: string;
+  banner?: string;
+  website?: string;
+  country?: string;
+  /** "Person" | "Group" — from MusicBrainz. */
+  artistType?: string;
+  formedYear?: number;
+  genres?: string[];
+  /** Deezer fan count — a real, live follower-style statistic. */
+  fans?: number;
+  deezerAlbums?: number;
 }
 
 /** In-process memo (30 min) so artist page views don't re-hit the API. */
@@ -270,12 +291,38 @@ export async function lenzoArtistBio(name: string): Promise<LenzoArtistBio | nul
         biography?: string | null;
         genre?: string | null;
         thumbnail?: string | null;
+        banner?: string | null;
+        website?: string | null;
+        country?: string | null;
+        artistType?: string | null;
+        formedYear?: number | null;
+        genres?: string[] | null;
+        deezer?: { fans?: number | null; albums?: number | null; picture?: string | null } | null;
       };
     }>(url, 12000);
     const r = payload?.result;
+    const biography = r?.biography && r.biography.trim() ? r.biography : undefined;
+    const deezerPicture = r?.deezer?.picture || undefined;
+    const thumbnail = r?.thumbnail || undefined;
+    // Biography is the anchor, but a picture-only hit is still valuable
+    // for the artist card — return it rather than dropping everything.
     const value: LenzoArtistBio | null =
-      r?.biography && r.biography.trim()
-        ? { name: r.name || name, biography: r.biography, genre: r.genre || undefined, thumbnail: r.thumbnail || undefined }
+      biography || thumbnail || deezerPicture
+        ? {
+            name: r?.name || name,
+            biography: biography || "",
+            genre: r?.genre || undefined,
+            thumbnail,
+            deezerPicture,
+            banner: r?.banner || undefined,
+            website: r?.website || undefined,
+            country: r?.country || undefined,
+            artistType: r?.artistType || undefined,
+            formedYear: typeof r?.formedYear === "number" && r.formedYear > 1900 ? r.formedYear : undefined,
+            genres: Array.isArray(r?.genres) ? r.genres.filter((g): g is string => Boolean(g)).slice(0, 4) : undefined,
+            fans: typeof r?.deezer?.fans === "number" && r.deezer.fans > 0 ? r.deezer.fans : undefined,
+            deezerAlbums: typeof r?.deezer?.albums === "number" && r.deezer.albums > 0 ? r.deezer.albums : undefined,
+          }
         : null;
     bioMemo.set(key, { value, expires: Date.now() + 30 * 60 * 1000 });
     return value;

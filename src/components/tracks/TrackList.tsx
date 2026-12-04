@@ -9,7 +9,7 @@ import TrackSheet from "@/components/tracks/TrackSheet";
 import { usePlayerStore, prefetchTracks } from "@/lib/store/player";
 import { useSession } from "@/lib/store/session";
 import { useUi } from "@/lib/store/ui";
-import { formatDuration } from "@/lib/client/fetcher";
+import { formatCount, formatDuration } from "@/lib/client/fetcher";
 import { useOnline } from "@/lib/client/hooks";
 import type { Track } from "@/types";
 
@@ -56,6 +56,8 @@ interface TrackListProps {
   emptyMessage?: string;
   /** How far into the list background warm-up reaches (default 3). */
   warmLimit?: number;
+  /** Real play counts (track id → count) — shown instead of the duration when present. */
+  playCounts?: Record<string, number>;
 }
 
 export default function TrackList({
@@ -67,6 +69,7 @@ export default function TrackList({
   compact = false,
   emptyMessage = "Nothing here yet.",
   warmLimit = 3,
+  playCounts,
 }: TrackListProps) {
   const [sheetTrack, setSheetTrack] = useState<Track | null>(null);
   const router = useRouter();
@@ -293,7 +296,12 @@ export default function TrackList({
                     <Heart className={`size-4 ${session.isLiked(track.id) ? "fill-current" : ""}`} />
                   </button>
                 )}
-                {!compact && <span className="w-10 text-right text-xs tabular-nums text-faint">{formatDuration(track.duration)}</span>}
+                {!compact &&
+                  (playCounts && playCounts[track.id] !== undefined ? (
+                    <span className="w-20 text-right text-xs tabular-nums text-faint">{formatCount(playCounts[track.id])}</span>
+                  ) : (
+                    <span className="w-10 text-right text-xs tabular-nums text-faint">{formatDuration(track.duration)}</span>
+                  ))}
                 <button
                   type="button"
                   aria-label={`More options for ${track.title}`}
