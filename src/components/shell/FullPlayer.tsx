@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -474,9 +474,49 @@ function MobileArtistSections({ current }: { current: Track }) {
   const artist = data.data?.artist ?? null;
   const ownTracks = data.data?.tracks ?? [];
   const ownAlbums = data.data?.albums ?? [];
-  // Exact catalogue total from the server's paged walk; falls back to the
-  // loaded page count while the walk is still in flight on a cold artist.
-  const songCount = data.data?.totalTracks ?? ownTracks.length;
+
+  // Exact catalogue total: the artist payload carries it when the count
+  // route's 12h walk is already cached; otherwise fetch the dedicated
+  // count route in the background (nothing waits on it) and upgrade the
+  // page-count fallback once it lands.
+  const [exactTotal, setExactTotal] = useState<number | null>(null);
+  const payloadTotal = data.data?.totalTracks;
+  const needsCount = Boolean(data.data) && !payloadTotal;
+  const countArtistId = artistId;
+  useEffect(() => {
+    if (!needsCount || !countArtistId) {
+      setExactTotal(null);
+      return;
+    }
+    let alive = true;
+    const storeKey = `lenzo-artist-count:${countArtistId}`;
+    try {
+      const hit = JSON.parse(sessionStorage.getItem(storeKey) || "null") as { total: number; at: number } | null;
+      if (hit?.total && Date.now() - hit.at < 86_400_000) {
+        setExactTotal(hit.total);
+        return;
+      }
+    } catch {
+      /* private mode — just fetch */
+    }
+    fetch(`/api/music/artist-count/${encodeURIComponent(countArtistId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: { total?: number | null } | null) => {
+        if (alive && j?.total) {
+          setExactTotal(j.total);
+          try {
+            sessionStorage.setItem(storeKey, JSON.stringify({ total: j.total, at: Date.now() }));
+          } catch {
+            /* private mode — best-effort */
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [needsCount, countArtistId]);
+  const songCount = payloadTotal ?? exactTotal ?? ownTracks.length;
 
   if (data.loading) {
     return (
