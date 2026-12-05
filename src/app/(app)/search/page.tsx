@@ -149,6 +149,9 @@ function SearchInner() {
   const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const [focused, setFocused] = useState(false);
+  // Recents latch: once the user taps the field they stay on the recents
+  // landing even when focus moves away — only the Cancel button closes it.
+  const [recentsOpen, setRecentsOpen] = useState(false);
   const [cached, setCached] = useState<CachedResults | null>(null);
   const query = typed !== null ? typed : urlQuery || lastQuery;
   const debounced = useDebounced(query.trim(), 200);
@@ -357,7 +360,10 @@ function SearchInner() {
               ref={inputRef}
               value={query}
               onChange={(e) => setTyped(e.target.value)}
-              onFocus={() => setFocused(true)}
+              onFocus={() => {
+                setFocused(true);
+                setRecentsOpen(true);
+              }}
               onBlur={() => setTimeout(() => setFocused(false), 150)}
               placeholder="Songs, artists, albums or moods…"
               className="min-w-0 flex-1 bg-transparent text-base font-medium text-ink outline-none placeholder:text-faint"
@@ -386,6 +392,29 @@ function SearchInner() {
                 <X className="size-3.5" />
               </button>
             )}
+            {(recentsOpen || query.trim()) && (
+              <button
+                type="button"
+                aria-label="Cancel search"
+                onClick={() => {
+                  setRecentsOpen(false);
+                  setTyped("");
+                  setLastQuery("");
+                  setCached(null);
+                  setFocused(false);
+                  inputRef.current?.blur();
+                  try {
+                    sessionStorage.removeItem(LASTQ_KEY);
+                    sessionStorage.removeItem(RESULTS_KEY);
+                    sessionStorage.removeItem(SCROLL_KEY);
+                  } catch { /* private mode */ }
+                  router.replace("/search", { scroll: false });
+                }}
+                className="shrink-0 rounded-pill px-2 py-1 text-sm font-semibold text-muted hover:text-ink"
+              >
+                Cancel
+              </button>
+            )}
           </div>
         </form>
       </div>
@@ -394,7 +423,7 @@ function SearchInner() {
       {debounced.length < 2 && (
         <SearchLanding
           items={recentItems}
-          focused={focused}
+          open={recentsOpen}
           onOpen={openRecentItem}
           onRemove={removeRecentItem}
           onClear={clearRecentItems}
@@ -583,13 +612,13 @@ function SuggestRowItem({ row, query, onCommit, onRecent }: { row: SuggestRow; q
 
 function SearchLanding({
   items,
-  focused,
+  open,
   onOpen,
   onRemove,
   onClear,
 }: {
   items: RecentItem[];
-  focused: boolean;
+  open: boolean;
   onOpen: (item: RecentItem) => void;
   onRemove: (item: RecentItem) => void;
   onClear: () => void;
@@ -614,7 +643,7 @@ function SearchLanding({
 
   return (
     <div className="flex flex-col gap-8">
-      {focused && items.length > 0 && (
+      {open && items.length > 0 && (
         <section>
           <div className="mb-2 flex items-center justify-between">
             <h2 className="text-lg font-bold text-ink">Recent searches</h2>
@@ -668,7 +697,7 @@ function SearchLanding({
           </div>
         </section>
       )}
-      {(!focused || items.length === 0) && (
+      {(!open || items.length === 0) && (
         <section>
           <h2 className="mb-3 text-lg font-bold text-ink">Browse all</h2>
           <GenreGrid />

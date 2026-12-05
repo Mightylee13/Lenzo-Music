@@ -629,10 +629,23 @@ export async function cacheTrackAudio(track: Track): Promise<void> {
   }
 }
 
+/** Deferred device-cache warm of a track the listener just left — one
+    timer per track, short because the SW itself serialises full-file
+    copies behind live audio (a warm can never steal the pipe mid-song). */
+const outgoingWarms = new Set<string>();
+function scheduleOutgoingWarm(track: Track): void {
+  if (outgoingWarms.has(track.id)) return;
+  outgoingWarms.add(track.id);
+  setTimeout(() => {
+    outgoingWarms.delete(track.id);
+    void cacheTrackAudio(track);
+  }, 5_000);
+}
+
 export async function resolveAudio(
   track: Track,
   force = false,
-  opts: { prefetch?: boolean; failedUrl?: string } = {},
+  opts: { prefetch?: boolean; failedUrl?: string; timeoutMs?: number } = {},
 ): Promise<ResolvedAudio> {
   const key = memoKey(track);
   const cached = resolvedCache.get(key);
@@ -650,6 +663,10 @@ export async function resolveAudio(
   // starts feel slow, especially after a long song.
   const controller = new AbortController();
   if (opts.prefetch) prefetchControllers.set(controller, track.id);
+  // A source that already failed this session gets a short leash: if the
+  // re-resolve can't produce audio in a few seconds, the skip path takes
+  // over — the listener never stares at a 15s spinner for a dead source.
+  const leash = opts.timeoutMs ? setTimeout(() => controller.abort(), opts.timeoutMs) : null;
 
   const promise = fetch("/api/music/resolve", {
     method: "POST",
@@ -667,6 +684,7 @@ export async function resolveAudio(
       return data.audio;
     })
     .finally(() => {
+      if (leash) clearTimeout(leash);
       inflight.delete(key);
       prefetchControllers.forEach((id, ctrl) => {
         if (ctrl === controller) prefetchControllers.delete(ctrl);
@@ -949,6 +967,20 @@ async function startTrack(
   const token = ++resolveToken;
   const store = usePlayerStore.getState();
   dropPreload();
+  // The track we're leaving played for a bit — file its full audio into
+  // the device cache (deferred, the SW waits out live streams itself) so
+  // going back to it later starts instantly instead of re-downloading.
+  const outgoing = store.current;
+  if (
+    outgoing &&
+    outgoing.id !== track.id &&
+    !isOffline() &&
+    !usePlayerStore.getState().unplayable[outgoing.id] &&
+    audio &&
+    (audio.currentTime >= 20 || (outgoing.duration > 0 && audio.currentTime >= outgoing.duration * 0.2))
+  ) {
+    scheduleOutgoingWarm(outgoing);
+  }
   // A fresh track gets a fresh recovery budget (each track may need up to
   // two stream re-kicks and three system-pause auto-resumes).
   streamKicks = 0;
@@ -1025,6 +1057,7 @@ async function startTrack(
       // memoised dead source back to itself.
       resolved = await resolveAudio(track, wasUnplayable || opts.forceFreshResolve, {
         failedUrl: opts.forceFreshResolve ? usePlayerStore.getState().resolved?.audioUrl : undefined,
+        timeoutMs: wasUnplayable ? 6000 : undefined,
       });
     }
     if (token !== resolveToken) return; // user skipped ahead while resolving
@@ -1312,12 +1345,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     el.addEventListener("ended", () => {
       // The song finished — good moment to file its full audio into the
       // device cache (replays then start instantly and work offline).
-      // Deferred so the next track's stream gets the bandwidth first.
+      // Short defer only; the SW holds the copy behind the next track's
+      // live stream by itself.
       const finished = usePlayerStore.getState().current;
       if (finished) {
         setTimeout(() => {
           void cacheTrackAudio(finished);
-        }, 15000);
+        }, 3000);
       }
       const { repeat, shuffle, queue, index } = usePlayerStore.getState();
       if (repeat === "one") {
@@ -1357,6 +1391,33 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   playTrack: (track, context) => {
+    const state = get();
+    // Same-song retap: the element still holds this track's stream, so
+    // restart it in place — no teardown, no resolve round-trip, no
+    // re-download. Spotify semantics: playing row replays from the top,
+    // paused row resumes where it stopped.
+    if (state.current?.id === track.id && audio && audio.src && !state.unplayable[track.id]) {
+      const queue = context && context.length ? context : state.queue.length ? state.queue : [track];
+      const index = Math.max(0, queue.findIndex((t) => t.id === track.id));
+      const atEnd = state.duration > 0 && audio.currentTime >= state.duration - 0.5;
+      if (queue !== state.queue) set({ queue, index });
+      userPauseAt = 0;
+      clearColdStart();
+      disarmStallWatchdog();
+      streamKicks = 0;
+      autoResumes = 0;
+      try {
+        audio.currentTime = state.isPlaying || atEnd ? 0 : audio.currentTime;
+      } catch { /* not seekable yet — play() still works from the top */ }
+      audio
+        .play()
+        .then(() => set({ isPlaying: true, status: "playing", error: null }))
+        .catch(() => {
+          // The source went dead while idle — fall back to the full path.
+          void startTrack(track, queue, index);
+        });
+      return;
+    }
     const queue = context && context.length ? context : [track];
     const index = Math.max(0, queue.findIndex((t) => t.id === track.id));
     void startTrack(track, queue, index);
@@ -1557,6 +1618,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   setSeeking: (seeking) => set({ seeking }),
   setLyrics: (lyrics) => set({ lyrics }),
 }));
+
+// Debug handle for headless probes and support diagnostics.
+if (typeof window !== "undefined") {
+  (window as unknown as Record<string, unknown>).__lenzoPlayer = usePlayerStore;
+}
 
 function reorder(tracks: Track[], startIndex: number): Track[] {
   const indices = orderedIndices(tracks.length, startIndex);

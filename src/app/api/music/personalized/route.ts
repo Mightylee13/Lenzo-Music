@@ -124,13 +124,20 @@ export async function GET(request: Request) {
     }
   }
 
+  // "More of what you like" only stands on its own when the catalogue
+  // left enough unseen tracks — lenzo exposes ~10 per artist, so with few
+  // picks the leftovers fold into Recommended instead of a dropped row.
+  const deeperRow = deeperCuts.slice(0, 20);
+  const recommendedRow =
+    deeperRow.length >= 4 ? recommended.slice(0, 20) : [...recommended, ...deeperRow].slice(0, 20);
+
   const value = {
     rows: (
       [
         { id: "made-for-you", title: "Made for you", kind: "tracks", tracks: madeForYou.slice(0, 20) },
-        { id: "recommended-today", title: "Recommended for today", kind: "tracks", tracks: recommended.slice(0, 20) },
+        { id: "recommended-today", title: "Recommended for today", kind: "tracks", tracks: recommendedRow },
         { id: "recent-releases", title: "Recent releases", kind: "albums", albums: releases.slice(0, 14) },
-        { id: "more-of-what-you-like", title: "More of what you like", kind: "tracks", tracks: deeperCuts.slice(0, 20) },
+        { id: "more-of-what-you-like", title: "More of what you like", kind: "tracks", tracks: deeperRow },
         { id: "fans-also-like", title: "Fans also like", kind: "artists", artists: fansAlsoLike.slice(0, 14) },
       ] as PersonalizedRow[]
     ).filter((r) =>
