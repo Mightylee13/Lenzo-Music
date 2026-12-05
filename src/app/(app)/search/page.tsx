@@ -1,24 +1,84 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { SearchIcon, Play, X, ChevronRight } from "lucide-react";
+import { SearchIcon, Play, X, ChevronRight, PlusCircle, CheckCircle2 } from "lucide-react";
 import Artwork from "@/components/ui/Artwork";
 import { EmptyState, ErrorState, TrackListSkeleton } from "@/components/ui/skeletons";
 import { useApi, useDebounced } from "@/lib/client/hooks";
 import { albumTypeLabel } from "@/lib/labels";
 import { usePlayerStore, prefetchTracks } from "@/lib/store/player";
+import { useSession } from "@/lib/store/session";
 import { spotifyCardTrack } from "@/lib/client/spotifyCards";
 import type { LenzoSuggestion } from "@/lib/api/lenzoApi";
-import type { SearchResults, Track } from "@/types";
+import type { SearchResults, Track, Album, Artist } from "@/types";
 
 /* ============================================================
    SEARCH — debounced instant search with suggestions, recent
    history and artist/album cards, all sources merged into one list.
    ============================================================ */
 
-const RECENT_KEY = "lenzo.search.recent";
+/* Recent searches remember the REAL things the user opened — songs,
+   albums, artists, playlists with their artwork — capped at 25. */
+const RECENT_ITEMS_KEY = "lenzo.search.recent.items";
+const RECENT_ITEMS_MAX = 25;
+
+type RecentKind = "track" | "album" | "artist" | "playlist";
+
+interface RecentItem {
+  type: RecentKind;
+  id: string;
+  title: string;
+  /** Ready-made subtitle, e.g. "Song • Burna Boy" or "EP • Abefe". */
+  sub: string | null;
+  image: string | null;
+  at: number;
+}
+
+function readRecentItems(): RecentItem[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECENT_ITEMS_KEY) ?? "[]") as RecentItem[];
+    return Array.isArray(raw) ? raw.filter((i) => i && i.id && i.title).slice(0, RECENT_ITEMS_MAX) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeRecentItems(items: RecentItem[]) {
+  try {
+    localStorage.setItem(RECENT_ITEMS_KEY, JSON.stringify(items.slice(0, RECENT_ITEMS_MAX)));
+  } catch { /* private mode */ }
+}
+
+/** Record an opened thing (deduped, newest first) and return the new list. */
+function rememberRecentItem(item: Omit<RecentItem, "at">): RecentItem[] {
+  const key = `${item.type}:${item.id}`;
+  const next = [
+    { ...item, at: Date.now() },
+    ...readRecentItems().filter((i) => `${i.type}:${i.id}` !== key),
+  ].slice(0, RECENT_ITEMS_MAX);
+  writeRecentItems(next);
+  return next;
+}
+
+/** Normalise any row subtitle to the recents style: "Song • Burna Boy". */
+function subToBullets(s: string | null | undefined): string | null {
+  if (!s) return null;
+  return (
+    s
+      .replace(/^New\s*[·•]\s*/i, "")
+      .replace(/\s*[|·]\s*/g, " • ")
+      .trim() || null
+  );
+}
+
+/** The playable Track behind a recent song entry (resolves itself). */
+function recentTrackFromItem(item: RecentItem): Track {
+  const artist = item.sub?.includes("•") ? (item.sub.split("•").pop() ?? "").trim() : item.sub;
+  return spotifyCardTrack({ type: "track", id: item.id, title: item.title, subtitle: artist || null, image: item.image });
+}
 const SCROLL_KEY = "lenzo.search.scroll";
 // Remembers the query across navigations so coming back (from an album,
 // artist or the dock's Search tab) restores the search instead of wiping it.
@@ -86,7 +146,7 @@ function SearchInner() {
   const urlQuery = params.get("q") ?? "";
   const [typed, setTyped] = useState<string | null>(null);
   const [lastQuery, setLastQuery] = useState("");
-  const [recent, setRecent] = useState<string[]>([]);
+  const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
   const [focused, setFocused] = useState(false);
   const [cached, setCached] = useState<CachedResults | null>(null);
   const query = typed !== null ? typed : urlQuery || lastQuery;
@@ -94,14 +154,49 @@ function SearchInner() {
   const searching = debounced.length >= 2;
 
   useEffect(() => {
+    setRecentItems(readRecentItems());
     try {
-      setRecent(JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]"));
       setLastQuery(sessionStorage.getItem(LASTQ_KEY) ?? "");
       setCached(readResultsCache());
-    } catch {
-      setRecent([]);
-    }
+    } catch { /* private mode */ }
   }, []);
+
+  // Recents record the thing actually opened — a played song, a visited
+  // album or artist page — not the raw text typed into the box.
+  const rememberItem = useCallback((item: Omit<RecentItem, "at">) => {
+    setRecentItems(rememberRecentItem(item));
+  }, []);
+  const removeRecentItem = useCallback((item: RecentItem) => {
+    setRecentItems((prev) => {
+      const next = prev.filter((i) => !(i.type === item.type && i.id === item.id));
+      writeRecentItems(next);
+      return next;
+    });
+  }, []);
+  const clearRecentItems = useCallback(() => {
+    setRecentItems([]);
+    try {
+      localStorage.removeItem(RECENT_ITEMS_KEY);
+    } catch { /* private mode */ }
+  }, []);
+
+  // Opening a recent entry replays it: songs play again, sets navigate.
+  const openRecentItem = useCallback(
+    (item: RecentItem) => {
+      rememberItem(item);
+      if (item.type === "track") {
+        const track = recentTrackFromItem(item);
+        usePlayerStore.getState().playTrack(track, [track]);
+      } else if (item.type === "album") {
+        router.push(`/albums/${item.id}`);
+      } else if (item.type === "artist") {
+        router.push(`/artists/${item.id}`);
+      } else {
+        router.push(`/playlists/${item.id}`);
+      }
+    },
+    [rememberItem, router]
+  );
 
   // Browser back/forward between ?q= entries re-syncs the box — but never
   // while the user is typing: the debounced replace would land mid-keystroke
@@ -191,11 +286,6 @@ function SearchInner() {
 
   const commit = (q: string) => {
     setTyped(q);
-    if (q.trim().length >= 2) {
-      const next = [q, ...recent.filter((r) => r !== q)].slice(0, 8);
-      setRecent(next);
-      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
-    }
   };
 
   // Instant local suggestions — recent searches that match what's typed,
@@ -204,9 +294,12 @@ function SearchInner() {
     const q = query.trim().toLowerCase();
     if (!q) return [];
     const pool = new Set<string>();
-    for (const r of recent) if (r !== q && r.toLowerCase().includes(q)) pool.add(r);
+    for (const r of recentItems) {
+      const t = r.title.toLowerCase();
+      if (t !== q && t.includes(q)) pool.add(r.title);
+    }
     return [...pool].slice(0, 5);
-  }, [query, recent]);
+  }, [query, recentItems]);
 
   // The LIVE page, straight from the suggest endpoint: text completions on
   // top, then the matching songs right under the last text row, then any
@@ -295,9 +388,10 @@ function SearchInner() {
       {/* Empty states — only while the field is idle. */}
       {debounced.length < 2 && (
         <SearchLanding
-          recent={recent}
-          onPick={commit}
-          onClear={() => { setRecent([]); localStorage.removeItem(RECENT_KEY); }}
+          items={recentItems}
+          onOpen={openRecentItem}
+          onRemove={removeRecentItem}
+          onClear={clearRecentItems}
         />
       )}
 
@@ -309,13 +403,13 @@ function SearchInner() {
           {live.text.length > 0 && (
             <div className="flex flex-col">
               {live.text.map((row) => (
-                <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} />
+                <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} onRecent={rememberItem} />
               ))}
             </div>
           )}
 
           {view?.results ? (
-            <SearchResultsView results={view.results} query={debounced} tracks={view.results.tracks} />
+            <SearchResultsView results={view.results} query={debounced} tracks={view.results.tracks} onRecent={rememberItem} />
           ) : results.error ? (
             <div className="mt-4">
               <ErrorState message={`${results.error} — try another source.`} onRetry={results.reload} />
@@ -325,7 +419,7 @@ function SearchInner() {
               {live.tracks.length > 0 && (
                 <section className="mt-4">
                   <h2 className="mb-1 px-1 text-lg font-bold text-ink">Songs</h2>
-                  <LiveTrackRows rows={live.tracks} />
+                  <LiveTrackRows rows={live.tracks} onRecent={rememberItem} />
                 </section>
               )}
 
@@ -336,7 +430,7 @@ function SearchInner() {
                   </h2>
                   <div className="flex flex-col">
                     {live.entities.map((row) => (
-                      <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} />
+                      <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} onRecent={rememberItem} />
                     ))}
                   </div>
                 </section>
@@ -367,7 +461,7 @@ function SearchInner() {
 
 /** Songs section of the LIVE typing view — straight from the suggest
     endpoint, playable through the existing player with next/prev context. */
-function LiveTrackRows({ rows }: { rows: Extract<SuggestRow, { kind: "entity" }>[] }) {
+function LiveTrackRows({ rows, onRecent }: { rows: Extract<SuggestRow, { kind: "entity" }>[]; onRecent: (item: Omit<RecentItem, "at">) => void }) {
   const playTrack = usePlayerStore((s) => s.playTrack);
   const current = usePlayerStore((s) => s.current);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
@@ -382,7 +476,14 @@ function LiveTrackRows({ rows }: { rows: Extract<SuggestRow, { kind: "entity" }>
           <button
             key={row.key}
             type="button"
-            onClick={() => (isCurrent ? usePlayerStore.getState().toggle() : playTrack(track, queue))}
+            onClick={() => {
+              if (isCurrent) {
+                usePlayerStore.getState().toggle();
+                return;
+              }
+              onRecent({ type: "track", id: row.id ?? row.text, title: row.text, sub: subToBullets(row.sub), image: row.image ?? null });
+              playTrack(track, queue);
+            }}
             onPointerEnter={() => prefetchTracks([track], 1)}
             onTouchStart={() => prefetchTracks([track], 1)}
             className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
@@ -405,7 +506,7 @@ function LiveTrackRows({ rows }: { rows: Extract<SuggestRow, { kind: "entity" }>
 }
 
 /** One suggestion row: text completion, or a real entity (artist/track/album). */
-function SuggestRowItem({ row, query, onCommit }: { row: SuggestRow; query: string; onCommit: (q: string) => void }) {
+function SuggestRowItem({ row, query, onCommit, onRecent }: { row: SuggestRow; query: string; onCommit: (q: string) => void; onRecent?: (item: Omit<RecentItem, "at">) => void }) {
   const router = useRouter();
   const playTrack = usePlayerStore((s) => s.playTrack);
 
@@ -430,21 +531,26 @@ function SuggestRowItem({ row, query, onCommit }: { row: SuggestRow; query: stri
   }
 
   const open = () => {
+    const remembered = { type: row.type as RecentKind, id: row.id ?? row.text, title: row.text, sub: subToBullets(row.sub), image: row.image ?? null };
     if (row.type === "artist" && row.id) {
+      onRecent?.(remembered);
       router.push(`/artists/${row.id}`);
       return;
     }
-    if (row.type === "track" && row.id) {
+    if (row.type === "track") {
+      onRecent?.(remembered);
       playSuggestTrack(row);
       return;
     }
     // Real sets navigate — tapping an album/playlist row must open it,
     // never run another search for its title.
     if (row.type === "album" && row.id) {
+      onRecent?.(remembered);
       router.push(`/albums/${row.id}`);
       return;
     }
     if (row.type === "playlist" && row.id) {
+      onRecent?.(remembered);
       router.push(`/playlists/${row.id}`);
       return;
     }
@@ -469,29 +575,97 @@ function SuggestRowItem({ row, query, onCommit }: { row: SuggestRow; query: stri
   );
 }
 
-function SearchLanding({ recent, onPick, onClear }: { recent: string[]; onPick: (q: string) => void; onClear: () => void }) {
+function SearchLanding({
+  items,
+  onOpen,
+  onRemove,
+  onClear,
+}: {
+  items: RecentItem[];
+  onOpen: (item: RecentItem) => void;
+  onRemove: (item: RecentItem) => void;
+  onClear: () => void;
+}) {
+  const session = useSession();
+  const likedIds = useMemo(() => new Set(session.library.likedTracks.map((t) => t.id)), [session.library.likedTracks]);
+  const savedAlbumIds = useMemo(() => new Set(session.library.savedAlbums.map((a) => a.id)), [session.library.savedAlbums]);
+  const followedIds = useMemo(() => new Set(session.library.followedArtists.map((a) => a.id)), [session.library.followedArtists]);
+
+  const toggleSave = (item: RecentItem) => {
+    if (item.type === "track") {
+      const existing = session.library.likedTracks.find((t) => t.id === item.id);
+      void session.toggleLike(existing ?? recentTrackFromItem(item));
+    } else if (item.type === "album") {
+      const existing = session.library.savedAlbums.find((a) => a.id === item.id);
+      void session.toggleSaveAlbum(existing ?? ({ id: item.id, title: item.title, artist: item.sub ?? "", artwork: item.image ?? "" } as Album));
+    } else if (item.type === "artist") {
+      const existing = session.library.followedArtists.find((a) => a.id === item.id);
+      void session.toggleFollowArtist(existing ?? ({ id: item.id, name: item.title, image: item.image ?? "" } as Artist));
+    }
+  };
+
   return (
     <div className="flex flex-col gap-8">
-      {recent.length > 0 && (
+      {items.length > 0 && (
         <section>
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-2 flex items-center justify-between">
             <h2 className="text-lg font-bold text-ink">Recent searches</h2>
             <button type="button" onClick={onClear} className="text-xs font-semibold text-muted hover:text-ink">Clear all</button>
           </div>
-          <div className="flex flex-wrap gap-2">
-            {recent.map((q) => (
-              <button key={q} type="button" onClick={() => onPick(q)} className="flex items-center gap-2 rounded-pill bg-card px-3.5 py-2 text-xs font-semibold text-ink hover:bg-elevated">
-                <X className="size-3 text-faint" aria-hidden />
-                {q}
-              </button>
-            ))}
+          <div className="flex flex-col">
+            {items.map((item) => {
+              const saved =
+                item.type === "track" ? likedIds.has(item.id)
+                : item.type === "album" ? savedAlbumIds.has(item.id)
+                : item.type === "artist" ? followedIds.has(item.id)
+                : false;
+              const round = item.type === "artist";
+              const fallbackLabel = item.type === "artist" ? "Artist" : item.type === "playlist" ? "Playlist" : item.type === "album" ? "Album" : "Song";
+              return (
+                <div key={`${item.type}:${item.id}`} className="flex items-center gap-1 rounded-xl pr-1 hover:bg-white/4">
+                  <button type="button" onClick={() => onOpen(item)} className="flex min-w-0 flex-1 items-center gap-3 rounded-xl px-2 py-1.5 text-left">
+                    {item.image ? (
+                      <img src={item.image} alt="" className={`size-12 shrink-0 object-cover ${round ? "rounded-full" : "rounded-lg"}`} loading="lazy" />
+                    ) : (
+                      <span className={`grid size-12 shrink-0 place-items-center bg-white/8 ${round ? "rounded-full" : "rounded-lg"}`}>
+                        <SearchIcon className="size-4 text-muted" />
+                      </span>
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-bold text-ink">{item.title}</span>
+                      <span className="block truncate text-xs text-muted">{item.sub ?? fallbackLabel}</span>
+                    </span>
+                  </button>
+                  {item.type !== "playlist" && (
+                    <button
+                      type="button"
+                      aria-label={saved ? "Saved" : "Save"}
+                      onClick={() => toggleSave(item)}
+                      className={`grid size-10 shrink-0 place-items-center rounded-full ${saved ? "text-emerald-400" : "text-muted hover:text-ink"}`}
+                    >
+                      {saved ? <CheckCircle2 className="size-5 fill-current" /> : <PlusCircle className="size-5" strokeWidth={1.5} />}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label="Remove from recent searches"
+                    onClick={() => onRemove(item)}
+                    className="grid size-10 shrink-0 place-items-center rounded-full text-muted hover:text-ink"
+                  >
+                    <X className="size-4" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}
-      <section>
-        <h2 className="mb-3 text-lg font-bold text-ink">Browse all</h2>
-        <GenreGrid />
-      </section>
+      {items.length === 0 && (
+        <section>
+          <h2 className="mb-3 text-lg font-bold text-ink">Browse all</h2>
+          <GenreGrid />
+        </section>
+      )}
     </div>
   );
 }
@@ -522,7 +696,7 @@ export function GenreGrid({ genres }: { genres?: { id: string; name: string; gra
   );
 }
 
-function SearchResultsView({ results, query, tracks }: { results: SearchResults; query: string; tracks: Track[] }) {
+function SearchResultsView({ results, query, tracks, onRecent }: { results: SearchResults; query: string; tracks: Track[]; onRecent: (item: Omit<RecentItem, "at">) => void }) {
   const playTrack = usePlayerStore((s) => s.playTrack);
   const toggle = usePlayerStore((s) => s.toggle);
   const current = usePlayerStore((s) => s.current);
@@ -657,121 +831,76 @@ function SearchResultsView({ results, query, tracks }: { results: SearchResults;
   const best = rows[0]?.score ?? 0;
   const visible = best >= 90 ? rows.filter((r) => r.score > 10) : rows;
 
-  // Spotify-style arrangement: one hero "Top result", a Songs list, then
-  // swipeable Albums / Artists / Playlists shelves — not one flat soup.
+  // One hero "Top result", then ONE mixed list — strongest matches first,
+  // songs/albums/artists/playlists interleaved, no group headings.
   const currentIsPlaying = usePlayerStore((s) => s.isPlaying);
   const top = visible.find((r) => r.score >= 90) ?? null;
-  const songRows = visible.filter((r) => r.kind === "song" && r.id !== top?.id);
-  const albumRows = visible.filter((r) => r.kind === "album");
-  const artistRows = visible.filter((r) => r.kind === "artist");
-  const playlistRows = visible.filter((r) => r.kind === "playlist");
+  const list = visible.filter((r) => r.id !== top?.id);
 
   return (
     <div className="flex flex-col gap-7">
-      {top && <TopResultCard row={top} isPlaying={currentIsPlaying} />}
+      {top && <TopResultCard row={top} isPlaying={currentIsPlaying} onRecent={onRecent} />}
 
-      {songRows.length > 0 && (
-        <section>
-          <h2 className="mb-1 px-1 text-lg font-bold text-ink">Songs</h2>
-          <div className="flex flex-col">
-            {songRows.slice(0, 8).map((row) => {
-              const isCurrent = current?.id === row.track?.id;
-              return (
-                <button
-                  key={row.id}
-                  type="button"
-                  onClick={() => (isCurrent ? toggle() : playTrack(row.track!, tracks))}
-                  onPointerEnter={row.track ? () => prefetchTracks([row.track!], 1) : undefined}
-                  onTouchStart={row.track ? () => prefetchTracks([row.track!], 1) : undefined}
-                  className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
-                >
-                  <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className="size-12 shrink-0 rounded-lg object-cover" loading="lazy" />
-                  <span className="min-w-0 flex-1">
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <span className={`min-w-0 truncate text-sm font-bold ${isCurrent ? "text-cyan" : "text-ink"}`}>{row.title}</span>
-                      {row.track?.explicit && <span className="shrink-0 rounded bg-white/10 px-1 text-[10px] font-bold text-muted">E</span>}
-                    </span>
-                    <span className="block truncate text-xs text-muted">{row.subtitle}</span>
+      <div className="flex flex-col">
+        {list.slice(0, 30).map((row) => {
+          if (row.kind === "song" && row.track) {
+            const isCurrent = current?.id === row.track.id;
+            return (
+              <button
+                key={row.id}
+                type="button"
+                onClick={() => {
+                  if (isCurrent) {
+                    toggle();
+                    return;
+                  }
+                  onRecent({ type: "track", id: row.track!.providerId ?? row.track!.id, title: row.title, sub: subToBullets(row.subtitle), image: row.artwork });
+                  playTrack(row.track!, tracks);
+                }}
+                onPointerEnter={() => prefetchTracks([row.track!], 1)}
+                onTouchStart={() => prefetchTracks([row.track!], 1)}
+                className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
+              >
+                <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className="size-12 shrink-0 rounded-lg object-cover" loading="lazy" />
+                <span className="min-w-0 flex-1">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className={`min-w-0 truncate text-sm font-bold ${isCurrent ? "text-cyan" : "text-ink"}`}>{row.title}</span>
+                    {row.track.explicit && <span className="shrink-0 rounded bg-white/10 px-1 text-[10px] font-bold text-muted">E</span>}
                   </span>
-                  <span className="grid size-9 shrink-0 place-items-center rounded-full bg-white/8 text-ink">
-                    {isCurrent && currentIsPlaying ? <EqualizerIcon /> : <Play className="size-4 fill-current" />}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {albumRows.length > 0 && (
-        <section>
-          <h2 className="mb-1 px-1 text-lg font-bold text-ink">Albums & EPs</h2>
-          <div className="flex flex-col">
-            {albumRows.slice(0, 6).map((row) => (
-              <Link
-                key={row.id}
-                href={row.href && /^https?:\/\//.test(row.href) ? `/albums/${row.id.replace(/^al-/, "")}` : row.href ?? `/albums/${row.id.replace(/^al-/, "")}`}
-                className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
-              >
-                <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className="size-11 shrink-0 rounded-lg object-cover" loading="lazy" />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-bold text-ink">{row.title}</span>
                   <span className="block truncate text-xs text-muted">{row.subtitle}</span>
                 </span>
-                <ChevronRight className="size-4 shrink-0 text-faint" />
-              </Link>
-            ))}
-          </div>
-        </section>
-      )}
-      {artistRows.length > 0 && (
-        <section>
-          <h2 className="mb-1 px-1 text-lg font-bold text-ink">Artists</h2>
-          <div className="flex flex-col">
-            {artistRows.slice(0, 6).map((row) => (
-              <Link
-                key={row.id}
-                href={row.href ?? `/artists/${row.id.replace(/^ar-/, "")}`}
-                className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
-              >
-                <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className="size-11 shrink-0 rounded-full object-cover" loading="lazy" />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-bold text-ink">{row.title}</span>
-                  <span className="block truncate text-xs text-muted">{row.subtitle}</span>
+                <span className="grid size-9 shrink-0 place-items-center rounded-full bg-white/8 text-ink">
+                  {isCurrent && currentIsPlaying ? <EqualizerIcon /> : <Play className="size-4 fill-current" />}
                 </span>
-                <ChevronRight className="size-4 shrink-0 text-faint" />
-              </Link>
-            ))}
-          </div>
-        </section>
-      )}
-      {playlistRows.length > 0 && (
-        <section>
-          <h2 className="mb-1 px-1 text-lg font-bold text-ink">Playlists</h2>
-          <div className="flex flex-col">
-            {playlistRows.slice(0, 6).map((row) => (
-              <Link
-                key={row.id}
-                href={row.href ?? "/playlists"}
-                className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
-              >
-                <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className="size-11 shrink-0 rounded-lg object-cover" loading="lazy" />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-bold text-ink">{row.title}</span>
-                  <span className="block truncate text-xs text-muted">{row.subtitle}</span>
-                </span>
-                <ChevronRight className="size-4 shrink-0 text-faint" />
-              </Link>
-            ))}
-          </div>
-        </section>
-      )}
+              </button>
+            );
+          }
+          const cleanId = row.id.replace(/^(al|ar|pl)-/, "");
+          const base = row.kind === "artist" ? "artists" : row.kind === "playlist" ? "playlists" : "albums";
+          const href = row.kind === "album" && row.href && /^https?:\/\//.test(row.href) ? `/albums/${cleanId}` : row.href ?? `/${base}/${cleanId}`;
+          return (
+            <Link
+              key={row.id}
+              href={href}
+              onClick={() => onRecent({ type: row.kind as RecentKind, id: cleanId, title: row.title, sub: subToBullets(row.subtitle), image: row.artwork })}
+              className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
+            >
+              <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className={`size-11 shrink-0 object-cover ${row.round ? "rounded-full" : "rounded-lg"}`} loading="lazy" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-bold text-ink">{row.title}</span>
+                <span className="block truncate text-xs text-muted">{row.subtitle}</span>
+              </span>
+              <ChevronRight className="size-4 shrink-0 text-faint" />
+            </Link>
+          );
+        })}
+      </div>
     </div>
   );
 }
 
 /** The single highest-scoring result, presented Spotify-style. */
-function TopResultCard({ row, isPlaying }: { row: { kind: string; id: string; title: string; subtitle: string; artwork: string; round?: boolean; track?: Track }; isPlaying: boolean }) {
+function TopResultCard({ row, isPlaying, onRecent }: { row: { kind: string; id: string; title: string; subtitle: string; artwork: string; round?: boolean; track?: Track }; isPlaying: boolean; onRecent: (item: Omit<RecentItem, "at">) => void }) {
   const playTrack = usePlayerStore((s) => s.playTrack);
   const toggle = usePlayerStore((s) => s.toggle);
   const isCurrentSong = row.kind === "song" && !!row.track;
@@ -806,7 +935,14 @@ function TopResultCard({ row, isPlaying }: { row: { kind: string; id: string; ti
     return (
       <button
         type="button"
-        onClick={() => (usePlayerStore.getState().current?.id === row.track!.id ? toggle() : playTrack(row.track!, [row.track!]))}
+        onClick={() => {
+          if (usePlayerStore.getState().current?.id === row.track!.id) {
+            toggle();
+            return;
+          }
+          onRecent({ type: "track", id: row.track!.providerId ?? row.track!.id, title: row.title, sub: subToBullets(row.subtitle), image: row.artwork });
+          playTrack(row.track!, [row.track!]);
+        }}
         className="flex w-full items-center gap-3 rounded-card bg-card p-3 text-left transition-all hover:bg-elevated"
       >
         {body}
@@ -814,7 +950,11 @@ function TopResultCard({ row, isPlaying }: { row: { kind: string; id: string; ti
     );
   }
   return (
-    <Link href={row.kind === "artist" ? `/artists/${row.id.replace(/^ar-/, "")}` : `/albums/${row.id.replace(/^al-/, "")}`} className="flex w-full items-center gap-3 rounded-card bg-card p-3 transition-all hover:bg-elevated">
+    <Link
+      href={row.kind === "artist" ? `/artists/${row.id.replace(/^ar-/, "")}` : `/albums/${row.id.replace(/^al-/, "")}`}
+      onClick={() => onRecent({ type: row.kind === "artist" ? "artist" : "album", id: row.id.replace(/^(ar|al)-/, ""), title: row.title, sub: subToBullets(row.subtitle), image: row.artwork })}
+      className="flex w-full items-center gap-3 rounded-card bg-card p-3 transition-all hover:bg-elevated"
+    >
       {body}
     </Link>
   );

@@ -46,8 +46,12 @@ function rotate<T>(arr: T[], by: number): T[] {
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
-  const raw = (url.searchParams.get("artists") ?? "").slice(0, 800);
-  const ids = [...new Set(raw.split(",").map((s) => s.trim()).filter((s) => /^ar_[a-z0-9-]{1,80}$/.test(s)))].slice(0, MAX_ARTISTS);
+  const raw = (url.searchParams.get("artists") ?? "").slice(0, 1200);
+  // Two id shapes reach this route: the app's `ar_<slug>` keys AND the raw
+  // Spotify artist ids the onboarding picker saves (22-char base62). Both
+  // resolve through /api/music/artist/[id] — rejecting either shape silently
+  // emptied the whole personalized feed for those users.
+  const ids = [...new Set(raw.split(",").map((s) => s.trim()).filter((s) => /^ar_[a-z0-9-]{1,80}$/.test(s) || /^[A-Za-z0-9]{22}$/.test(s)))].slice(0, MAX_ARTISTS);
   if (!ids.length) return NextResponse.json({ rows: [] });
 
   const cacheKey = ids.join(",");

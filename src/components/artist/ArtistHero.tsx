@@ -252,8 +252,12 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
             />
           </div>
           <div ref={scrimFadeRef} className="absolute inset-0" aria-hidden>
-            <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-transparent to-black/45" />
-            <div className="absolute inset-x-0 bottom-0 h-2/3 bg-gradient-to-t from-bg via-bg/70 to-transparent" />
+            {/* Light at rest so the photo reads clear — only a whisper of
+                dimming plus a modest bottom fade behind the name. The fade
+                itself belongs to the collapse (scrimFadeRef opacity), never
+                to the resting photo. */}
+            <div className="absolute inset-0 bg-gradient-to-b from-black/20 via-transparent to-black/25" />
+            <div className="absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-bg via-bg/35 to-transparent" />
           </div>
 
           {/* Name block rides the photo gradient, then travels into the bar */}

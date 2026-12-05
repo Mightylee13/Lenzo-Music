@@ -60,6 +60,7 @@ interface PersonalizedRow {
 export default function HomePage() {
   const user = useSession((s) => s.user);
   const followedArtists = useSession((s) => s.library.followedArtists);
+  const recentlyPlayed = useSession((s) => s.library.recentlyPlayed);
   const shell = useApi<HomePayload>("/api/home");
   // Spotify's own home feed (trending songs, popular artists, releases…)
   // — the primary shelves, exactly in Spotify's order. The admin shelves
@@ -106,6 +107,25 @@ export default function HomePage() {
                 badge="Artist"
                 round
                 href={`/artists/${ar.id}`}
+              />
+            </Tile>
+          ))}
+        </Section>
+      )}
+
+      {/* Recent rotation — what the user actually played, Spotify-style.
+          Real history from the library, never faked. */}
+      {user && recentlyPlayed.length > 0 && (
+        <Section title="Recent rotation">
+          {recentlyPlayed.slice(0, 14).map((track) => (
+            <Tile key={track.id}>
+              <MediaCard
+                artwork={track.artwork}
+                seed={track.id}
+                label={track.title}
+                title={track.title}
+                subtitle={track.artist}
+                onPlay={() => usePlayerStore.getState().playTrack(track, recentlyPlayed.slice(0, 14))}
               />
             </Tile>
           ))}
