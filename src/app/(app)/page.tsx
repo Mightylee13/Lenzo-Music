@@ -9,18 +9,19 @@ import { CardSkeleton, ErrorState } from "@/components/ui/skeletons";
 import { useApi } from "@/lib/client/hooks";
 import { greeting } from "@/lib/client/fetcher";
 import { albumTypeLabel } from "@/lib/labels";
-import { spotifyCardHref, spotifyCardTrack, type SpotifyCard } from "@/lib/client/spotifyCards";
 import { useSession } from "@/lib/store/session";
 import { usePlayerStore } from "@/lib/store/player";
-import type { LenzoHomeSection } from "@/lib/api/lenzoApi";
 import type { Album, Artist, Playlist, Track } from "@/types";
 
 /* ============================================================
-   HOME — greeting, hero, then every admin-enabled section.
-   Sections load "small small": local shelves render instantly
-   from the shell response and every remote shelf fetches on
-   its own via /api/home/section, appearing as soon as it is
-   ready — a slow shelf never blocks the rest of the page.
+   HOME — greeting, quick tiles, then the shelves: the rows the
+   user's picked artists generate, their own history, the admin
+   featured playlist and every admin-enabled section (charts,
+   playlists, genre shelves…). Sections load "small small":
+   local shelves render instantly from the shell response and
+   every remote shelf fetches on its own via /api/home/section,
+   appearing as soon as it is ready — a slow shelf never blocks
+   the rest of the page.
    ============================================================ */
 
 interface SectionPayload {
@@ -42,12 +43,6 @@ interface HomePayload {
   sections: SectionDescriptor[];
   featured: Playlist | null;
 }
-/** Lenzo /api/spotify/home via /api/music/spotify-home. */
-interface LenzoHomeFeed {
-  greeting?: string;
-  note?: string;
-  sections: LenzoHomeSection[];
-}
 /** Rows built from the artists the user picked (onboarding / Settings). */
 interface PersonalizedRow {
   id: string;
@@ -63,30 +58,22 @@ export default function HomePage() {
   const followedArtists = useSession((s) => s.library.followedArtists);
   const recentlyPlayed = useSession((s) => s.library.recentlyPlayed);
   const shell = useApi<HomePayload>("/api/home");
-  // Spotify's own home feed (trending songs, popular artists, releases…)
-  // — the primary shelves, exactly in Spotify's order. The admin shelves
-  // below stay as fallback content when it is unavailable.
-  const feed = useApi<LenzoHomeFeed>("/api/music/spotify-home");
   // The picked artists drive real rows: Made for you, Recommended for
-  // today, More of what you like and Fans also like — built server-side
-  // from each artist's live catalogue.
+  // today, Recent releases, More of what you like and Fans also like —
+  // built server-side from each artist's live catalogue, woven with
+  // global trending so the shelves are not just the followed artists.
   const pickedIds = user && followedArtists.length > 0 ? followedArtists.slice(0, 12).map((a) => a.id).join(",") : "";
   const personalized = useApi<{ rows: PersonalizedRow[] }>(
     pickedIds ? `/api/music/personalized?artists=${encodeURIComponent(pickedIds)}` : null
   );
   const hello = useMemo(greeting, []);
-  // Spotify's feed arrives in its own order; "Trending songs" is pinned
-  // right under the quick tiles so the page opens on music, and the rest
-  // of the feed shelves follow the personalized rows.
-  const feedSections = feed.data?.sections ?? [];
-  const trendingSection = feedSections.find((s) => /trending/i.test(s.title)) ?? null;
 
   return (
     <div className="flex flex-col gap-8 animate-fade-in">
       {/* Greeting — instant, no data needed */}
       <header>
         <h1 className="text-2xl font-extrabold tracking-tight text-ink md:text-4xl">
-          {feed.data?.greeting ?? hello}{user ? `, ${user.username}` : ""}.
+          {hello}{user ? `, ${user.username}` : ""}.
         </h1>
       </header>
 
@@ -97,24 +84,29 @@ export default function HomePage() {
         <QuickTile href="/radio" icon={<Sparkles className="size-5" />} title="Radio" note="Endless stations" />
       </div>
 
-      {/* Spotify's trending songs — pinned so the page opens on music. */}
-      {trendingSection && <SpotifyFeedSection section={trendingSection} />}
-      {feed.loading && !feed.data && (
-        <section>
-          <div className="mb-3 h-4 w-40 animate-pulse rounded bg-white/8" />
-          <div className="hide-scrollbar flex gap-3 overflow-x-auto md:gap-4">
-            {[0, 1, 2, 3, 4, 5].map((n) => (
-              <div key={n} className="w-[7.5rem] shrink-0 md:w-[10.5rem]">
-                <CardSkeleton count={1} />
-              </div>
-            ))}
-          </div>
-        </section>
+      {/* The artists the user picked on signup / in Settings — their
+          choices are what personalise the feed, so they lead the page. */}
+      {user && followedArtists.length > 0 && (
+        <Section title="Your artists">
+          {followedArtists.slice(0, 14).map((ar) => (
+            <Tile key={ar.id}>
+              <MediaCard
+                artwork={ar.image}
+                seed={ar.id}
+                label={ar.name}
+                title={ar.name}
+                subtitle="Artist"
+                badge="Artist"
+                round
+                href={`/artists/${ar.id}`}
+              />
+            </Tile>
+          ))}
+        </Section>
       )}
 
       {/* Personalized rows from those picks — each loads on its own and
-          only renders when it has real content. Now blended with global
-          trending, so the shelves are not just the followed artists. */}
+          only renders when it has real content. */}
       {personalized.data?.rows.map((row) =>
         row.kind === "tracks" && row.tracks?.length ? (
           <Section key={row.id} title={row.title}>
@@ -167,26 +159,6 @@ export default function HomePage() {
         ) : null
       )}
 
-      {/* The artists the user picked on signup / in Settings. */}
-      {user && followedArtists.length > 0 && (
-        <Section title="Your artists">
-          {followedArtists.slice(0, 14).map((ar) => (
-            <Tile key={ar.id}>
-              <MediaCard
-                artwork={ar.image}
-                seed={ar.id}
-                label={ar.name}
-                title={ar.name}
-                subtitle="Artist"
-                badge="Artist"
-                round
-                href={`/artists/${ar.id}`}
-              />
-            </Tile>
-          ))}
-        </Section>
-      )}
-
       {/* Recent rotation — what the user actually played. Real history
           from the library, never faked. */}
       {user && recentlyPlayed.length > 0 && (
@@ -206,90 +178,24 @@ export default function HomePage() {
         </Section>
       )}
 
-      {/* The rest of Spotify's home feed — popular artists, releases,
-          radio and charts, in Spotify's own order. */}
-      {feedSections.filter((s) => s !== trendingSection).map((section, i) => (
-        <SpotifyFeedSection key={`${section.title}-${i}`} section={section} />
-      ))}
-
-      {/* Hero featured playlist — fallback content only (the Spotify feed
-          replaces it; showing both made the page clash) */}
-      {!feed.data && shell.data?.featured && <FeaturedHero playlist={shell.data.featured} />}
+      {/* Hero featured playlist — admin-curated, above the shelves. */}
+      {shell.data?.featured && <FeaturedHero playlist={shell.data.featured} />}
 
       {/* Whole-feed failure — cached shelves may still show above */}
       {shell.error && !shell.data && (
         <ErrorState message={`Home failed to load — ${shell.error}`} onRetry={shell.reload} />
       )}
 
-      {/* Admin sections — in admin order, each loading independently.
-          Skipped entirely while the Spotify feed is showing. */}
-      {!feed.data &&
-        shell.data?.sections.map((descriptor) =>
-          descriptor.payload ? (
-            <HomeSection key={descriptor.id} payload={descriptor.payload} />
-          ) : (
-            <RemoteSection key={descriptor.id} id={descriptor.id} title={descriptor.title} />
-          )
-        )}
+      {/* Admin sections — the page's backbone, in admin order, each
+          loading independently. */}
+      {shell.data?.sections.map((descriptor) =>
+        descriptor.payload ? (
+          <HomeSection key={descriptor.id} payload={descriptor.payload} />
+        ) : (
+          <RemoteSection key={descriptor.id} id={descriptor.id} title={descriptor.title} />
+        )
+      )}
     </div>
-  );
-}
-
-/* ---------- Spotify home feed ---------- */
-
-/** A card's subtitle, with lenzo's "Spotify" attribution replaced by the
-    card's own kind — the brand name is noise under a title. */
-function cardSubtitle(card: LenzoHomeSection["items"][number], round: boolean): string {
-  const raw = (card.subtitle ?? "").trim();
-  if (raw && !/^spotify$/i.test(raw)) return raw;
-  if (card.type === "artist" || round) return "Artist";
-  if (card.type === "album") return "Album";
-  if (card.type === "playlist") return "Playlist";
-  return "";
-}
-
-/** One shelf of Spotify's home feed, rendered with the same tiles as the
-    rest of home: songs play, artists and releases open their pages, and
-    radio/chart/playlist cards run a real search on their name — nothing
-    dead-ends. */
-function SpotifyFeedSection({ section }: { section: LenzoHomeSection }) {
-  return (
-    <Section title={section.title}>
-      {section.items.slice(0, 20).map((card) => {
-        if (card.type === "track") {
-          const track = spotifyCardTrack(card);
-          return (
-            <Tile key={`${card.type}-${card.id}`}>
-              <MediaCard
-                artwork={card.image ?? ""}
-                seed={card.id}
-                label={card.title}
-                title={card.title}
-                subtitle={card.subtitle ?? ""}
-                badge={card.explicit ? "E" : undefined}
-                onPlay={() => usePlayerStore.getState().playTrack(track, [track])}
-              />
-            </Tile>
-          );
-        }
-        const href = spotifyCardHref(card as SpotifyCard) ?? `/search?q=${encodeURIComponent(card.title)}`;
-        const round = card.type === "artist";
-        return (
-          <Tile key={`${card.type}-${card.id}`}>
-            <MediaCard
-              artwork={card.image ?? ""}
-              seed={card.id}
-              label={card.title}
-              title={card.title}
-              subtitle={cardSubtitle(card, round)}
-              badge={round ? "Artist" : undefined}
-              round={round}
-              href={href}
-            />
-          </Tile>
-        );
-      })}
-    </Section>
   );
 }
 

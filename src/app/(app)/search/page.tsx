@@ -12,7 +12,7 @@ import { usePlayerStore, prefetchTracks } from "@/lib/store/player";
 import { useSession } from "@/lib/store/session";
 import { spotifyCardTrack } from "@/lib/client/spotifyCards";
 import type { LenzoSuggestion } from "@/lib/api/lenzoApi";
-import type { SearchResults, Track, Album, Artist } from "@/types";
+import type { SearchResults, Track, Album, Artist, Playlist } from "@/types";
 
 /* ============================================================
    SEARCH — debounced instant search with suggestions, recent
@@ -354,15 +354,16 @@ function SearchInner() {
     return [...pool].slice(0, 5);
   }, [query, recentItems]);
 
-  // The LIVE page, straight from the suggest endpoint: text completions on
-  // top, then the matching songs right under the last text row, then any
-  // artist/album/playlist rows. One row per idea — an entity with the same
-  // text as a query row wins, so "Zinoleesky" never appears twice.
+  // The LIVE page is ONE list. The light suggest endpoint fills it the
+  // moment it lands (converted into the same row model the full search
+  // uses), and the full catalogue search replaces that same list in place
+  // when it arrives — richer rows, same layout, never a second block.
   const live = useMemo(() => {
     const text: Extract<SuggestRow, { kind: "query" }>[] = [];
     const tracks: Extract<SuggestRow, { kind: "entity" }>[] = [];
     const entities: Extract<SuggestRow, { kind: "entity" }>[] = [];
     const seenText = new Set<string>();
+    const seenEntity = new Set<string>();
     const q = debounced.toLowerCase();
     const pushQuery = (t: string) => {
       const k = t.toLowerCase();
@@ -376,26 +377,46 @@ function SearchInner() {
       if (!s.text) continue;
       if (s.type === "query") {
         pushQuery(s.text);
-      } else if (s.type === "track") {
-        const key = `track:${s.id ?? s.text}`;
-        if (seenText.has(key)) continue;
-        seenText.add(key);
-        tracks.push({ kind: "entity", key, type: s.type, text: s.text, sub: s.sub ?? null, id: s.id ?? null, image: s.image ?? null });
       } else {
         const key = `${s.type}:${s.id ?? s.text}`;
-        if (seenText.has(key)) continue;
-        seenText.add(key);
-        entities.push({ kind: "entity", key, type: s.type, text: s.text, sub: s.sub ?? null, id: s.id ?? null, image: s.image ?? null });
+        if (seenEntity.has(key)) continue;
+        seenEntity.add(key);
+        const row: Extract<SuggestRow, { kind: "entity" }> = { kind: "entity", key, type: s.type, text: s.text, sub: s.sub ?? null, id: s.id ?? null, image: s.image ?? null };
+        if (s.type === "track") tracks.push(row);
+        else entities.push(row);
       }
     }
-    return { text: text.slice(0, 6), tracks: tracks.slice(0, 6), entities: entities.slice(0, 4) };
+    return { text: text.slice(0, 6), tracks: tracks.slice(0, 10), entities: entities.slice(0, 6) };
   }, [localSuggestions, suggest.data]);
 
-  // The pinned suggest songs must not repeat in the full results below.
-  const pinnedTrackIds = useMemo(
-    () => new Set(live.tracks.map((r) => `tr_sp_${r.id ?? r.text}`)),
-    [live.tracks],
-  );
+  // The suggest rows as a SearchResults payload — the pre-full-search
+  // content of the ONE list. Artists and albums from suggest carry real
+  // Spotify ids, so their rows open the same pages the full results do.
+  const liveResults = useMemo<SearchResults | null>(() => {
+    if (live.tracks.length === 0 && live.entities.length === 0) return null;
+    const artistRows = live.entities.filter((e) => e.type === "artist");
+    const albumRows = live.entities.filter((e) => e.type === "album");
+    const playlistRows = live.entities.filter((e) => e.type === "playlist");
+    return {
+      tracks: live.tracks.map(suggestTrack),
+      artists: artistRows.map((e) => ({ id: e.id ?? e.text, name: e.text, image: e.image ?? "" }) as Artist),
+      albums: albumRows.map((e) => ({
+        id: e.id ?? e.text,
+        title: e.text,
+        artist: (e.sub ?? "").replace(/^Album\s*\|\s*/i, "").trim(),
+        artwork: e.image ?? "",
+        type: "album",
+      }) as Album),
+      playlists: playlistRows.map((e) => ({ id: e.id ?? e.text, name: e.text, owner: (e.sub ?? "").replace(/^Playlist\s*\|\s*/i, "").trim(), artwork: e.image ?? "", tracks: [] }) as unknown as Playlist),
+      podcasts: [],
+      total: live.tracks.length + live.entities.length,
+    };
+  }, [live]);
+
+  // What the ONE list shows: the full catalogue search when it has
+  // content, otherwise the suggest-filled list. A zero-hit full search
+  // never wipes the suggest rows away mid-typing.
+  const shownResults = view?.results && view.results.total > 0 ? view.results : liveResults;
 
   return (
     <div className="flex flex-col gap-6 animate-fade-in">
@@ -487,10 +508,9 @@ function SearchInner() {
         />
       )}
 
-      {/* Typing view: text completions lead at the top, the light suggest
-          songs sit right under them and STAY there, and the full catalogue
-          results stream in below without ever replacing what is already
-          on screen. */}
+      {/* Typing view: text completions lead at the top, and below them
+          ONE result list — the suggest endpoint fills it instantly, the
+          full catalogue search replaces it in place when it lands. */}
       {searching && (
         <div className="flex flex-col animate-fade-in">
           {live.text.length > 0 && (
@@ -501,41 +521,20 @@ function SearchInner() {
             </div>
           )}
 
-          {live.tracks.length > 0 && (
-            <section className="mt-4">
-              <h2 className="mb-1 px-1 text-lg font-bold text-ink">Songs</h2>
-              <LiveTrackRows rows={live.tracks} onRecent={rememberItem} />
-            </section>
-          )}
-
-          {live.entities.length > 0 && (
-            <section className="mt-4">
-              <h2 className="mb-1 px-1 text-lg font-bold text-ink">
-                {live.entities[0].type === "artist" ? "Artists" : live.entities[0].type === "album" ? "Albums" : "More"}
-              </h2>
-              <div className="flex flex-col">
-                {live.entities.map((row) => (
-                  <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} onRecent={rememberItem} />
-                ))}
-              </div>
-            </section>
-          )}
-
-          {view?.results ? (
+          {shownResults ? (
             <section className="mt-5">
               <SearchResultsView
-                results={view.results}
+                results={shownResults}
                 query={debounced}
-                tracks={view.results.tracks}
+                tracks={shownResults.tracks}
                 onRecent={rememberItem}
-                excludeTrackIds={pinnedTrackIds}
               />
             </section>
           ) : results.error ? (
             <div className="mt-4">
               <ErrorState message={`${results.error} — try another source.`} onRetry={results.reload} />
             </div>
-          ) : live.tracks.length === 0 && live.entities.length === 0 && (results.loading || suggest.loading) ? (
+          ) : (results.loading || suggest.loading) ? (
             <div className="mt-4 flex flex-col gap-3">
               {Array.from({ length: 4 }).map((_, i) => (
                 <div key={i} className="flex items-center gap-3 px-2">
@@ -598,52 +597,6 @@ function VerifiedTick() {
     <svg viewBox="0 0 24 24" className="size-3.5 shrink-0 text-[#4cb3ff]" fill="currentColor" aria-label="Verified artist">
       <path d="M12 2l2.4 2.1 3.1-.5 1 3 3 1-.5 3.1L23 12l-2 2.3.5 3.1-3 1-1 3-3.1-.5L12 22l-2.4-2.1-3.1.5-1-3-3-1 .5-3.1L1 12l2-2.3L2.5 6.6l3-1 1-3 3.1.5L12 2zm-1.2 13.6l5.3-5.3-1.4-1.4-3.9 3.9-1.9-1.9-1.4 1.4 3.3 3.3z" />
     </svg>
-  );
-}
-
-/** Songs section of the LIVE typing view — straight from the suggest
-    endpoint, playable through the existing player with next/prev context. */
-function LiveTrackRows({ rows, onRecent }: { rows: Extract<SuggestRow, { kind: "entity" }>[]; onRecent: (item: Omit<RecentItem, "at">) => void }) {
-  const playTrack = usePlayerStore((s) => s.playTrack);
-  const current = usePlayerStore((s) => s.current);
-  const isPlaying = usePlayerStore((s) => s.isPlaying);
-  const queue = useMemo(() => rows.map(suggestTrack), [rows]);
-
-  return (
-    <div className="flex flex-col">
-      {rows.map((row, i) => {
-        const track = queue[i];
-        const isCurrent = current?.id === track.id;
-        return (
-          <button
-            key={row.key}
-            type="button"
-            onClick={() => {
-              if (isCurrent) {
-                usePlayerStore.getState().toggle();
-                return;
-              }
-              onRecent({ type: "track", id: row.id ?? row.text, title: row.text, sub: subToBullets(row.sub), image: row.image ?? null });
-              playTrack(track, queue);
-            }}
-            onPointerEnter={() => prefetchTracks([track], 1)}
-            onTouchStart={() => prefetchTracks([track], 1)}
-            className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
-          >
-            <Artwork src={row.image} seed={row.key} label={row.text} alt="" className="size-12 shrink-0 rounded-lg object-cover" loading="lazy" />
-            <span className="min-w-0 flex-1">
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span className={`min-w-0 truncate text-sm font-bold ${isCurrent ? "text-cyan" : "text-ink"}`}>{row.text}</span>
-              </span>
-              {row.sub && <span className="block truncate text-xs text-muted">{row.sub.replace(/^Song\s*\|\s*/i, "")}</span>}
-            </span>
-            <span className="grid size-9 shrink-0 place-items-center rounded-full bg-white/8 text-ink">
-              {isCurrent && isPlaying ? <EqualizerIcon /> : <Play className="size-4 fill-current" />}
-            </span>
-          </button>
-        );
-      })}
-    </div>
   );
 }
 
@@ -843,7 +796,7 @@ export function GenreGrid({ genres }: { genres?: { id: string; name: string; gra
   );
 }
 
-function SearchResultsView({ results, query, tracks, onRecent, excludeTrackIds }: { results: SearchResults; query: string; tracks: Track[]; onRecent: (item: Omit<RecentItem, "at">) => void; excludeTrackIds?: Set<string> }) {
+function SearchResultsView({ results, query, tracks, onRecent }: { results: SearchResults; query: string; tracks: Track[]; onRecent: (item: Omit<RecentItem, "at">) => void }) {
   const playTrack = usePlayerStore((s) => s.playTrack);
   const toggle = usePlayerStore((s) => s.toggle);
   const current = usePlayerStore((s) => s.current);
@@ -920,9 +873,6 @@ function SearchResultsView({ results, query, tracks, onRecent, excludeTrackIds }
 
   let order = 0;
   for (const t of tracks.slice(0, 25)) {
-    // Songs already pinned in the live suggest block above the results
-    // would appear twice — skip them here, the pinned rows stay put.
-    if (excludeTrackIds?.has(t.id)) continue;
     rows.push({
       kind: "song",
       id: t.id,
