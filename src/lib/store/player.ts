@@ -1072,7 +1072,7 @@ async function startTrack(
   queue: Track[],
   index: number,
   resumeAt = 0,
-  opts: { forceFreshResolve?: boolean } = {},
+  opts: { forceFreshResolve?: boolean; fromUser?: boolean } = {},
 ) {
   const token = ++resolveToken;
   const store = usePlayerStore.getState();
@@ -1278,6 +1278,22 @@ async function startTrack(
       return;
     }
 
+    // A USER-TAPPED song is never swapped for a different one by the
+    // failure ladder: on a cold cache the page's own background prefetches
+    // queue ahead of the tap on the converter, the tap's resolve can hit
+    // the upstream deadline, and auto-skipping then played a neighbouring
+    // track the listener never asked for. One forced re-resolve (skips any
+    // cached dead answer); if that also fails, surface the error and leave
+    // the next move to the listener. Auto-advance keeps its skip ladder.
+    if (opts.fromUser && !opts.forceFreshResolve) {
+      usePlayerStore.setState({ status: "resolving", error: null });
+      void startTrack(track, usePlayerStore.getState().queue, usePlayerStore.getState().index, 0, {
+        fromUser: true,
+        forceFreshResolve: true,
+      });
+      return;
+    }
+
     const message = err instanceof Error ? err.message : "This track is unavailable right now.";
     usePlayerStore.setState({ status: "error", error: message, isPlaying: false });
     markUnplayable(track.id, message);
@@ -1287,9 +1303,11 @@ async function startTrack(
     // network or every converter is down — stop and surface the error).
     const state = usePlayerStore.getState();
     failureStreak += 1;
-    if (failureStreak <= 3 && state.queue.length > 1) {
+    if (!opts.fromUser && failureStreak <= 3 && state.queue.length > 1) {
       useUi.getState().showToast(`Skipping "${track.title}" — unavailable`, "info");
       state.next(true);
+    } else if (opts.fromUser) {
+      failureStreak = 0;
     }
   }
 }
@@ -1517,7 +1535,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const start = randomized ? Math.floor(Math.random() * tracks.length) : startIndex;
     const ordered = randomized ? reorder(tracks, start) : tracks;
     const idx = randomized ? start : startIndex;
-    void startTrack(ordered[idx], ordered, idx);
+    void startTrack(ordered[idx], ordered, idx, 0, { fromUser: true });
   },
 
   playTrack: (track, context) => {
@@ -1544,13 +1562,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         .then(() => set({ isPlaying: true, status: "playing", error: null }))
         .catch(() => {
           // The source went dead while idle — fall back to the full path.
-          void startTrack(track, queue, index);
+          void startTrack(track, queue, index, 0, { fromUser: true });
         });
       return;
     }
     const queue = context && context.length ? context : [track];
     const index = Math.max(0, queue.findIndex((t) => t.id === track.id));
-    void startTrack(track, queue, index);
+    void startTrack(track, queue, index, 0, { fromUser: true });
   },
 
   toggle: () => {
