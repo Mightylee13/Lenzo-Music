@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { BadgeCheck, Check, ChevronLeft, Heart, MoreHorizontal, Play, Shuffle } from "lucide-react";
 import Artwork from "@/components/ui/Artwork";
@@ -26,7 +27,8 @@ interface ArtistHeroProps {
 /* Scroll-progress windows for the collapsing header. */
 const MORPH_START_PX = 240; // distance (name → bar top) where the morph begins
 const MORPH_END_PX = 10; // distance where the name sits pinned in the bar
-const PHOTO_FADE_FROM = 0.5; // the hero photo dissolves over the second half
+const PHOTO_FADE_FROM = 0.4; // the hero photo dissolves over the final 60%
+const PHOTO_PIN = 0.9; // how strongly the photo pins while collapsing (1 = fully pinned)
 
 /**
  * Full-bleed artist hero, Spotify-style: photo, name + verified badge over
@@ -34,12 +36,20 @@ const PHOTO_FADE_FROM = 0.5; // the hero photo dissolves over the second half
  * latest-release shortcut, Follow, options on the left; shuffle and the
  * round play button on the right.
  *
- * Collapsing header: as the page scrolls, the artist name itself travels
- * up and shrinks into the compact bar (translate + scale toward the bar's
- * centre, so it "lands" as the small title), the verified badge and the
- * hero photo dissolve away, and the bar gains its solid background. Every
- * frame is computed from live rects, so scrolling back reverses the whole
- * thing smoothly and the two titles meet at the same spot — no jumps, no
+ * Collapsing header: as the page scrolls, the photo pins in place (slight
+ * drift for depth) while the content and the name slide up over it — the
+ * photo effectively collapses under the incoming page and dissolves as it
+ * goes. The artist name itself travels up and shrinks into the compact bar
+ * (translate + scale toward the bar's centre, so it "lands" as the small
+ * title), the verified badge fades, and the bar gains its solid background.
+ *
+ * The compact bar is PORTALLED to document.body: the page wrapper keeps a
+ * live entry animation transform, and any transformed ancestor silently
+ * becomes the containing block for position:fixed — the bar would scroll
+ * away with the content and the whole collapse would freeze (measured
+ * live: barTop tracked the scroll 1:1). Portalled, it is fixed to the real
+ * viewport on every breakpoint. Every frame is computed from live rects,
+ * so scrolling back reverses the whole thing smoothly — no jumps, no
  * duplicated text.
  */
 export default function ArtistHero({ artist, monthlyListeners, followers, latest, trackCount, onPlay, onShuffle }: ArtistHeroProps) {
@@ -58,9 +68,9 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
   const photoFadeRef = useRef<HTMLDivElement | null>(null);
   const scrimFadeRef = useRef<HTMLDivElement | null>(null);
 
-  // Scroll-driven collapse. The app normally scrolls inside <main>, but
-  // listen to the window as well — whichever surface actually scrolls
-  // drives the morph, so a wrong guess can never leave the header frozen.
+  // Scroll-driven collapse. One capture-phase document listener catches
+  // scroll events from EVERY scrolling surface (the app's <main>, the
+  // window, any nested scroller) without guessing which one moves.
   // Styles are written straight to the nodes inside a rAF — no re-renders.
   useEffect(() => {
     const scroller = (photoRef.current?.closest("main") as HTMLElement | null) ?? null;
@@ -78,6 +88,11 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
     };
     measure();
     let raf = 0;
+    // The translation currently applied to the morphing name. Its rect
+    // INCLUDES the transform, so the natural (layout) position is recovered
+    // by subtracting it — otherwise the next target chases its own output
+    // and the landing wobbles.
+    let applied = { x: 0, y: 0, s: 1 };
     const update = () => {
       raf = 0;
       const bar = barRef.current;
@@ -85,15 +100,36 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
       const title = titleRef.current;
       if (!bar || !nameText || !title) return;
       const barRect = bar.getBoundingClientRect();
-      const nameRect = nameText.getBoundingClientRect();
+      // The h1 is the name's layout box and is never transformed — measure
+      // progress against it so p cannot feed back into itself.
+      const holder = (nameText.parentElement as HTMLElement | null) ?? nameText;
+      const holderRect = holder.getBoundingClientRect();
       // p: 0 → name at rest on the photo; 1 → name pinned in the bar.
-      const p = clamp01((MORPH_START_PX - (nameRect.top - barRect.top)) / (MORPH_START_PX - MORPH_END_PX));
+      const p = clamp01((MORPH_START_PX - (holderRect.top - barRect.top)) / (MORPH_START_PX - MORPH_END_PX));
 
       const bg = bar.firstElementChild as HTMLElement | null;
       if (bg) bg.style.opacity = String(clamp01((p - 0.55) / 0.4));
       if (verifiedRef.current) verifiedRef.current.style.opacity = String(1 - clamp01(p / 0.35));
-      if (photoFadeRef.current) photoFadeRef.current.style.opacity = String(1 - clamp01((p - PHOTO_FADE_FROM) / (1 - PHOTO_FADE_FROM)));
-      if (scrimFadeRef.current) scrimFadeRef.current.style.opacity = String(1 - clamp01((p - PHOTO_FADE_FROM) / (1 - PHOTO_FADE_FROM)));
+      const fade = 1 - clamp01((p - PHOTO_FADE_FROM) / (1 - PHOTO_FADE_FROM));
+      if (scrimFadeRef.current) scrimFadeRef.current.style.opacity = String(fade);
+
+      // The collapse: counter-translate the photo so it pins to the
+      // viewport (0.9× — a whisper of drift for depth) while its container
+      // scrolls up and crops it away, bottom-first. The fade rides the
+      // same progress, so the picture dissolves exactly while it is being
+      // swallowed. Reverses by construction — everything derives from the
+      // live scroll position.
+      if (photoFadeRef.current) {
+        photoFadeRef.current.style.opacity = String(fade);
+        if (reduceMotion) {
+          photoFadeRef.current.style.transform = "";
+        } else {
+          const photoH = photoRef.current?.offsetHeight ?? 0;
+          const scroll = scroller?.scrollTop ?? window.scrollY;
+          const pin = Math.min(scroll * PHOTO_PIN, photoH);
+          photoFadeRef.current.style.transform = `translate3d(0, ${pin.toFixed(1)}px, 0)`;
+        }
+      }
 
       if (reduceMotion) {
         // No travel: fade the big name under the bar while the compact
@@ -105,12 +141,19 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
         return;
       }
 
-      // Travel the name to the bar's centre while shrinking it.
-      const targetX = barRect.left + barRect.width / 2 - (nameRect.left + nameRect.width / 2);
-      const targetY = barRect.top + barRect.height / 2 - (nameRect.top + nameRect.height / 2);
+      // Travel the name to the bar's centre while shrinking it, from its
+      // NATURAL centre (rect minus the transform we applied last frame —
+      // scale keeps the centre, so only the translation is subtracted).
+      const cur = nameText.getBoundingClientRect();
+      const natCentreX = cur.left + cur.width / 2 - applied.x;
+      const targetX = barRect.left + barRect.width / 2 - natCentreX;
+      const targetY = barRect.top + barRect.height / 2 - (holderRect.top + holderRect.height / 2);
       const scale = 1 - (1 - scaleEnd) * p;
-      nameText.style.opacity = "1";
-      nameText.style.transform = `translate(${(targetX * p).toFixed(2)}px, ${(targetY * p).toFixed(2)}px) scale(${scale.toFixed(4)})`;
+      applied = { x: targetX * p, y: targetY * p, s: scale };
+      // Crossfade exactly at the landing: the big name hands over to the
+      // compact title — never two titles stacked in the bar.
+      nameText.style.opacity = String(1 - clamp01((p - 0.75) / 0.25));
+      nameText.style.transform = `translate(${applied.x.toFixed(2)}px, ${applied.y.toFixed(2)}px) scale(${scale.toFixed(4)})`;
       // The compact title only takes over once the name has landed.
       title.style.opacity = String(clamp01((p - 0.75) / 0.25));
       title.style.transform = `translate(-50%, calc(-50% + ${((1 - clamp01((p - 0.75) / 0.25)) * 6).toFixed(2)}px))`;
@@ -122,16 +165,14 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
       measure();
       onScroll();
     };
-    scroller?.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("scroll", onScroll, { passive: true });
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
     window.addEventListener("resize", onResize);
     update();
     // Re-measure once the hero image has laid out (sizes shift the name).
     const settle = setTimeout(onScroll, 400);
     return () => {
       clearTimeout(settle);
-      scroller?.removeEventListener("scroll", onScroll);
-      window.removeEventListener("scroll", onScroll);
+      document.removeEventListener("scroll", onScroll, { capture: true });
       window.removeEventListener("resize", onResize);
       if (raf) cancelAnimationFrame(raf);
     };
@@ -159,38 +200,48 @@ export default function ArtistHero({ artist, monthlyListeners, followers, latest
         ? `${formatCount(followers)} followers`
         : undefined;
 
-  return (
-    <>
-      {/* Compact collapsing bar. Fixed to the viewport, capped to the app
-          column and centred, so it matches the hero's width on every
-          breakpoint; its background fades in only while collapsing. */}
-      <div ref={barRef} className="fixed left-1/2 top-0 z-30 w-full max-w-[1400px] -translate-x-1/2">
-        <div className="absolute inset-0 border-b border-hairline bg-bg opacity-0" aria-hidden />
-        <div className="px-4 pt-[env(safe-area-inset-top)] md:px-6">
-          <div className="relative flex h-12 items-center">
-            <button
-              type="button"
-              onClick={() => (history.length > 1 ? router.back() : router.push("/"))}
-              aria-label="Go back"
-              className="grid size-9 shrink-0 place-items-center rounded-full bg-black/45 text-ink backdrop-blur transition hover:bg-black/65"
-            >
-              <ChevronLeft className="size-5" />
-            </button>
-            <span
-              ref={titleRef}
-              className="pointer-events-none absolute left-1/2 top-1/2 max-w-[70%] truncate text-sm font-extrabold text-ink opacity-0"
-            >
-              {artist.name}
-            </span>
-          </div>
+  // Portal host for the compact bar — body has no transformed ancestor,
+  // so position:fixed means the viewport, always.
+  const [barHost, setBarHost] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    setBarHost(document.body);
+  }, []);
+
+  const bar = (
+    <div ref={barRef} className="fixed left-1/2 top-0 z-30 w-full max-w-[1400px] -translate-x-1/2">
+      <div className="absolute inset-0 border-b border-hairline bg-bg opacity-0" aria-hidden />
+      <div className="px-4 pt-[env(safe-area-inset-top)] md:px-6">
+        <div className="relative flex h-12 items-center">
+          <button
+            type="button"
+            onClick={() => (history.length > 1 ? router.back() : router.push("/"))}
+            aria-label="Go back"
+            className="grid size-9 shrink-0 place-items-center rounded-full bg-black/45 text-ink backdrop-blur transition hover:bg-black/65"
+          >
+            <ChevronLeft className="size-5" />
+          </button>
+          <span
+            ref={titleRef}
+            className="pointer-events-none absolute left-1/2 top-1/2 max-w-[70%] truncate text-sm font-extrabold text-ink opacity-0"
+          >
+            {artist.name}
+          </span>
         </div>
       </div>
+    </div>
+  );
+
+  return (
+    <>
+      {/* Compact collapsing bar: portalled to <body> (see doc comment). */}
+      {barHost ? createPortal(bar, barHost) : null}
 
       <header className="relative -mx-4 -mt-4 md:-mx-6 md:-mt-6">
-        <div ref={photoRef} className="relative">
-          {/* Photo + gradients fade out together during the collapse; the
-              morphing name is a sibling so it stays fully visible. */}
-          <div ref={photoFadeRef}>
+        <div ref={photoRef} className="relative overflow-hidden">
+          {/* The photo pins (counter-translated) while its container scrolls
+              up and crops it away — the fade rides that collapse. The
+              morphing name is a sibling so it travels independently. */}
+          <div ref={photoFadeRef} className="will-change-transform">
             <Artwork
               src={artist.image}
               seed={artist.id}

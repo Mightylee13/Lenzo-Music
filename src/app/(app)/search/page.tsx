@@ -89,15 +89,9 @@ function SearchInner() {
   const [recent, setRecent] = useState<string[]>([]);
   const [focused, setFocused] = useState(false);
   const [cached, setCached] = useState<CachedResults | null>(null);
-  // The query the user committed with Enter. While typing (debounced differs
-  // from it) the page is LIVE: suggestions + songs on the page itself. The
-  // heavy full search only fires once the query is committed — typing never
-  // waits on it.
-  const [submittedFor, setSubmittedFor] = useState(urlQuery);
   const query = typed !== null ? typed : urlQuery || lastQuery;
   const debounced = useDebounced(query.trim(), 200);
-  const isLive = debounced.length >= 2 && debounced !== submittedFor;
-  const isCommitted = debounced.length >= 2 && debounced === submittedFor;
+  const searching = debounced.length >= 2;
 
   useEffect(() => {
     try {
@@ -126,10 +120,10 @@ function SearchInner() {
     }
   }, [query]);
 
-  // Suggest drives the LIVE page (text completions + songs as you type) —
-  // no focus gate: whatever is typed is what the page shows.
+  // The text completions lead: the light suggest endpoint answers first and
+  // its rows render the moment they land, ahead of the songs below.
   const suggest = useApi<{ suggestions: LenzoSuggestion[] }>(
-    isLive ? `/api/music/suggest?q=${encodeURIComponent(debounced)}` : null
+    searching ? `/api/music/suggest?q=${encodeURIComponent(debounced)}` : null
   );
 
   // Debounced navigation keeps /search?q= shareable.
@@ -139,10 +133,11 @@ function SearchInner() {
     }
   }, [debounced, router]);
 
-  // The heavy catalogue search waits for Enter (isCommitted) — typing stays
-  // fast on the light suggest endpoint alone.
+  // The full catalogue search also runs while typing (200 ms debounce): the
+  // user gets the whole 50-song result set as they type, not only after
+  // Enter. The light suggest endpoint still leads it — text rows paint first.
   const results = useApi<{ results: SearchResults }>(
-    isCommitted ? `/api/music/search?q=${encodeURIComponent(debounced)}&limit=50` : null
+    searching ? `/api/music/search?q=${encodeURIComponent(debounced)}&limit=50` : null
   );
 
   // Fresh results replace the cache; cache is used while refetching.
@@ -203,8 +198,6 @@ function SearchInner() {
     }
   };
 
-  const searching = Boolean(debounced.length >= 2 && results.loading);
-
   // Instant local suggestions — recent searches that match what's typed,
   // shown while the server suggestion call is in flight.
   const localSuggestions = useMemo(() => {
@@ -261,8 +254,6 @@ function SearchInner() {
             e.preventDefault();
             setFocused(false);
             commit(query);
-            const q = query.trim();
-            if (q.length >= 2) setSubmittedFor(q); // Enter → full results
           }}
           role="search"
         >
@@ -310,10 +301,10 @@ function SearchInner() {
         />
       )}
 
-      {/* LIVE view: text completions, then the songs right under them, then
-          artist/album rows — everything on the page, no dropdown. The heavy
-          full search only runs once the query is committed with Enter. */}
-      {isLive && (
+      {/* Typing view: text completions lead at the top; the full catalogue
+          search streams in right below them, with the lighter suggest songs
+          covering the wait. No dropdown — everything happens on this page. */}
+      {searching && (
         <div className="flex flex-col animate-fade-in">
           {live.text.length > 0 && (
             <div className="flex flex-col">
@@ -323,62 +314,50 @@ function SearchInner() {
             </div>
           )}
 
-          {live.tracks.length > 0 ? (
-            <section className="mt-4">
-              <h2 className="mb-1 px-1 text-lg font-bold text-ink">Songs</h2>
-              <LiveTrackRows rows={live.tracks} />
-            </section>
-          ) : (
-            suggest.loading && (
-              <div className="mt-4 flex flex-col gap-3">
-                {Array.from({ length: 4 }).map((_, i) => (
-                  <div key={i} className="flex items-center gap-3 px-2">
-                    <div className="size-12 shrink-0 animate-pulse rounded-lg bg-white/8" />
-                    <div className="flex flex-1 flex-col gap-2">
-                      <div className="h-3 w-2/5 animate-pulse rounded bg-white/8" />
-                      <div className="h-3 w-1/4 animate-pulse rounded bg-white/8" />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )
-          )}
-
-          {live.entities.length > 0 && (
-            <section className="mt-4">
-              <h2 className="mb-1 px-1 text-lg font-bold text-ink">
-                {live.entities[0].type === "artist" ? "Artists" : live.entities[0].type === "album" ? "Albums" : "More"}
-              </h2>
-              <div className="flex flex-col">
-                {live.entities.map((row) => (
-                  <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} />
-                ))}
-              </div>
-            </section>
-          )}
-        </div>
-      )}
-
-      {/* Committed view — cached ones render instantly while a fresh fetch runs. */}
-      {searching && !view && (
-        <div className="flex flex-col gap-3">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="flex items-center gap-3 rounded-card bg-card p-3">
-              <div className="size-14 shrink-0 animate-pulse rounded-lg bg-white/8" />
-              <div className="flex flex-1 flex-col gap-2">
-                <div className="h-3 w-2/5 animate-pulse rounded bg-white/8" />
-                <div className="h-3 w-1/4 animate-pulse rounded bg-white/8" />
-              </div>
+          {view?.results ? (
+            <SearchResultsView results={view.results} query={debounced} tracks={view.results.tracks} />
+          ) : results.error ? (
+            <div className="mt-4">
+              <ErrorState message={`${results.error} — try another source.`} onRetry={results.reload} />
             </div>
-          ))}
-        </div>
-      )}
-      {isCommitted && (view || results.error) && (
-        <>
-          {results.error && <ErrorState message={`${results.error} — try another source.`} onRetry={results.reload} />}
+          ) : (
+            <>
+              {live.tracks.length > 0 && (
+                <section className="mt-4">
+                  <h2 className="mb-1 px-1 text-lg font-bold text-ink">Songs</h2>
+                  <LiveTrackRows rows={live.tracks} />
+                </section>
+              )}
 
-          {view?.results && <SearchResultsView results={view.results} query={debounced} tracks={view.results.tracks} />}
-        </>
+              {live.entities.length > 0 && (
+                <section className="mt-4">
+                  <h2 className="mb-1 px-1 text-lg font-bold text-ink">
+                    {live.entities[0].type === "artist" ? "Artists" : live.entities[0].type === "album" ? "Albums" : "More"}
+                  </h2>
+                  <div className="flex flex-col">
+                    {live.entities.map((row) => (
+                      <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} />
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {live.tracks.length === 0 && live.entities.length === 0 && (results.loading || suggest.loading) && (
+                <div className="mt-4 flex flex-col gap-3">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <div key={i} className="flex items-center gap-3 px-2">
+                      <div className="size-12 shrink-0 animate-pulse rounded-lg bg-white/8" />
+                      <div className="flex flex-1 flex-col gap-2">
+                        <div className="h-3 w-2/5 animate-pulse rounded bg-white/8" />
+                        <div className="h-3 w-1/4 animate-pulse rounded bg-white/8" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
       )}
     </div>
   );
@@ -457,6 +436,16 @@ function SuggestRowItem({ row, query, onCommit }: { row: SuggestRow; query: stri
     }
     if (row.type === "track" && row.id) {
       playSuggestTrack(row);
+      return;
+    }
+    // Real sets navigate — tapping an album/playlist row must open it,
+    // never run another search for its title.
+    if (row.type === "album" && row.id) {
+      router.push(`/albums/${row.id}`);
+      return;
+    }
+    if (row.type === "playlist" && row.id) {
+      router.push(`/playlists/${row.id}`);
       return;
     }
     onCommit(row.text);

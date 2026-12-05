@@ -868,6 +868,7 @@ function firstSuccess<T>(race: Array<Promise<T>>): Promise<T> {
 async function hedgedResolve(
   track: Track,
   attempts: Array<{ label: string; run: () => Promise<ResolvedAudio> }>,
+  failedUrl?: string,
 ): Promise<ResolvedAudio> {
   // Attempt i joins the race after i head starts — and never after a
   // winner landed (its post-delay check throws immediately).
@@ -882,6 +883,11 @@ async function hedgedResolve(
         const result = await withTimeout(attempt.run(), ATTEMPT_TIMEOUT_MS, `${attempt.label} timed out`);
         if (!result?.audioUrl || !identityMatches(track, result)) throw new AttemptRejected("identity/empty");
         if (!durationMatches(track, result)) throw new AttemptRejected("duration mismatch");
+        // Recovery passes the url that just failed on the device. Handing
+        // the SAME url back (the engine memoises its pick, so a forced
+        // re-resolve can return the identical dead stream) would send the
+        // client into the same silence — reject it and let the next path win.
+        if (failedUrl && result.audioUrl === failedUrl) throw new AttemptRejected("same url as the failed one");
         return result;
       } catch (err) {
         if (!(err instanceof AttemptRejected)) {
@@ -1092,7 +1098,7 @@ async function resolveViaEngine(track: Track, force = false): Promise<ResolvedAu
  * Throws a real error when nothing can serve the track; the UI surfaces
  * it honestly instead of faking playback.
  */
-export async function resolveTrack(track: Track, force = false, quality = "256"): Promise<ResolvedAudio> {
+export async function resolveTrack(track: Track, force = false, quality = "256", failedUrl?: string): Promise<ResolvedAudio> {
   // Registry for the stream route: lets /api/music/stream re-resolve by
   // track id when a signed url expires without any client JS (iOS PWA
   // control-center resume; see server/trackRegistry.ts).
@@ -1177,7 +1183,7 @@ export async function resolveTrack(track: Track, force = false, quality = "256")
     // behind it, which is what made starts take 30-60s. The whole race is
     // also hard-capped so all-paths-dead resolves fail in ~24s, not 45s+.
     return await withTimeout(
-      hedgedResolve(track, attempts),
+      hedgedResolve(track, attempts, failedUrl),
       RESOLVE_DEADLINE_MS,
       "resolve deadline exceeded",
     ).then((resolved) => {

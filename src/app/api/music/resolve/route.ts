@@ -15,7 +15,7 @@ export const maxDuration = 60;
  */
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => null)) as
-    | { track?: Track; force?: boolean; quality?: string }
+    | { track?: Track; force?: boolean; quality?: string; failedUrl?: string }
     | null;
 
   if (!body?.track?.id) {
@@ -28,7 +28,10 @@ export async function POST(request: Request) {
 
   try {
     if (body.force) clearMusicCache();
-    const audio = await resolveTrack(body.track, body.force, quality);
+    // failedUrl: the client reports the exact source that just died on it.
+    // A forced re-resolve must hand back a DIFFERENT working source, never
+    // the same dead url again.
+    const audio = await resolveTrack(body.track, body.force, quality, typeof body.failedUrl === "string" ? body.failedUrl : undefined);
     return NextResponse.json({ audio });
   } catch (err) {
     return NextResponse.json(

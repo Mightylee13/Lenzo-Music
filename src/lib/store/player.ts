@@ -113,6 +113,17 @@ let stallTimer: ReturnType<typeof setTimeout> | null = null;
 let kickTimer: ReturnType<typeof setTimeout> | null = null;
 let streamKicks = 0;
 let autoResumes = 0;
+// Progress bookkeeping for the ladder: the element's currentTime at the
+// previous watchdog fire. A fire with zero advance means the re-kicks are
+// re-requesting a source that will never deliver — time to re-resolve.
+let lastWatchdogPos = -1;
+// Forced re-resolves used by this track's recovery (bounded).
+let freshResolves = 0;
+// Only ONE fresh-resolve recovery may run at a time: the watchdog and the
+// element's error listener can both fire for the same dead source, and two
+// concurrent recoveries clobber each other — each new audio.load() aborts
+// the other's pending play() and the song ends up loaded but paused.
+let recoveryInFlight = false;
 /** Date.now() of the last USER-ordered pause (store pause action). */
 let userPauseAt = 0;
 /** The pagehide snapshot listener is registered once per document. */
@@ -161,16 +172,18 @@ function coldStartCheck(track: Track, pass: 1 | 2): void {
   }
   if (pass === 2 && !coldFreshResolved) {
     // Tap-3 behavior: throw the memoised URL away and resolve fresh —
-    // the converter hands out a different, working source.
+    // naming the dead url so the server returns a DIFFERENT source.
     coldFreshResolved = true;
     void (async () => {
       try {
+        const failedUrl = usePlayerStore.getState().resolved?.audioUrl;
         forgetResolvedTrack(track.id);
-        const fresh = await resolveAudio(track, true);
+        const fresh = await resolveAudio(track, true, { failedUrl });
         const now = usePlayerStore.getState();
         if (now.current?.id !== track.id || now.isPlaying) return;
         if (!audio) return;
         loadSource(audioSourceFor(fresh, track), true);
+        resumeAfterSwap(audio, true);
       } catch {
         /* the stall ladder keeps trying the existing source */
       }
@@ -202,15 +215,31 @@ function armStallWatchdog(el: HTMLAudioElement): void {
     const s = usePlayerStore.getState();
     if (s.seeking) return;
     if (Date.now() - userPauseAt < 2000) return; // user just paused — leave it
+    const pos = el.currentTime || 0;
+    const madeProgress = lastWatchdogPos < 0 || Math.abs(pos - lastWatchdogPos) > 0.25;
+    lastWatchdogPos = pos;
     if (el.paused) {
       // System paused the element under us — the play button's own rescue.
       if (autoResumes < MAX_AUTO_RESUMES) {
         autoResumes++;
         void el.play().catch(() => undefined);
+        return;
       }
+      // Every auto-resume failed: this is not a pause, the source is dead.
+      freshResolveRecover(el);
       return;
     }
-    if (streamKicks >= MAX_STREAM_KICKS) return;
+    // Playing but silent. A re-kick that produced zero progress means the
+    // SAME url will never deliver — stop re-requesting it and resolve a
+    // different source (what the user's manual taps end up doing).
+    if (!madeProgress && streamKicks > 0) {
+      freshResolveRecover(el);
+      return;
+    }
+    if (streamKicks >= MAX_STREAM_KICKS) {
+      freshResolveRecover(el);
+      return;
+    }
     streamKicks++;
     nudgeStream(el);
     cancelKickFallback();
@@ -224,6 +253,86 @@ function armStallWatchdog(el: HTMLAudioElement): void {
       if (el.readyState < 3) kickStream(el, el.currentTime || 0, true);
     }, KICK_FALLBACK_MS * streamKicks);
   }, STALL_WATCHDOG_MS);
+}
+
+/**
+ * Resume after a recovery source-swap. play() fired while a recovery's
+ * audio.load() is still churning gets aborted with AbortError — the song
+ * then sits loaded-but-paused, which is exactly the "tapped play, it went
+ * back to pause" report. Retry once once the fresh source can start; real
+ * rejections (NotAllowed/NotSupported) still surface honestly.
+ */
+function resumeAfterSwap(el: HTMLAudioElement, wantPlay: boolean): void {
+  if (!wantPlay) return;
+  const attempt = () => {
+    if (!usePlayerStore.getState().current || usePlayerStore.getState().seeking) return;
+    if (el.paused) {
+      void el.play().catch(() => {
+        if (usePlayerStore.getState().current) {
+          usePlayerStore.setState({ isPlaying: false, status: "paused" });
+        }
+      });
+    }
+  };
+  void el.play().catch((err: unknown) => {
+    if (!(err instanceof Error) || err.name !== "AbortError") return;
+    if (el.readyState >= 3) attempt();
+    else el.addEventListener("canplay", attempt, { once: true });
+  });
+}
+
+/**
+ * The ladder's healing rung: every re-kick re-requests the SAME url, so a
+ * dead upstream never fixes itself and the user sees play → pause → dead.
+ * Drop the resolve memo and ask the server for a NEW source while naming
+ * the failed url (the server then rejects any attempt returning it), and
+ * reload at the same position. Bounded per track — two fresh sources that
+ * also fail surface an honest error instead of spinning forever.
+ */
+function freshResolveRecover(el: HTMLAudioElement): void {
+  const state = usePlayerStore.getState();
+  const track = state.current;
+  if (!track) return;
+  if (recoveryInFlight) return; // one recovery at a time — see recoveryInFlight
+  if (freshResolves >= 2) {
+    usePlayerStore.setState({
+      status: "error",
+      isPlaying: false,
+      error: "This song's audio source isn't responding. Tap play to try again, or pick another version.",
+    });
+    setMediaPlaybackState("paused");
+    return;
+  }
+  freshResolves++;
+  recoveryInFlight = true;
+  const position = el.currentTime || 0;
+  // Play intent: an element pause fired by the DEAD SOURCE must not cancel
+  // the user's play — the pause listener syncs isPlaying to the element, so
+  // by recovery time it reads false. Only a recent USER-ordered pause (the
+  // store's pause action stamps userPauseAt) means "stay paused".
+  const wantPlay = state.isPlaying || Date.now() - userPauseAt > 2500;
+  void (async () => {
+    try {
+      forgetResolvedTrack(track.id);
+      const fresh = await resolveAudio(track, true, { failedUrl: state.resolved?.audioUrl });
+      if (usePlayerStore.getState().current?.id !== track.id) return;
+      if (!audio) return;
+      loadSource(audioSourceFor(fresh, track), true);
+      if (position > 0) {
+        const restore = () => {
+          try {
+            audio!.currentTime = position;
+          } catch { /* metadata not ready yet */ }
+        };
+        if (audio!.readyState >= 1) restore();
+        else audio!.addEventListener("loadedmetadata", restore, { once: true });
+      }
+      resumeAfterSwap(audio, wantPlay);
+    } catch { /* all sources failed — the UI keeps the honest state */ }
+    finally {
+      recoveryInFlight = false;
+    }
+  })();
 }
 
 /** Reload the element's current source and resume at `position`. */
@@ -433,7 +542,7 @@ export async function cacheTrackAudio(track: Track): Promise<void> {
 export async function resolveAudio(
   track: Track,
   force = false,
-  opts: { prefetch?: boolean } = {},
+  opts: { prefetch?: boolean; failedUrl?: string } = {},
 ): Promise<ResolvedAudio> {
   const key = memoKey(track);
   const cached = resolvedCache.get(key);
@@ -455,7 +564,7 @@ export async function resolveAudio(
   const promise = fetch("/api/music/resolve", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ track, force, quality: getAudioQuality() }),
+    body: JSON.stringify({ track, force, quality: getAudioQuality(), failedUrl: opts.failedUrl }),
     signal: controller.signal,
   })
     .then(async (res) => {
@@ -730,7 +839,13 @@ function loadSessionSnapshot(): { track: Track; queue: Track[]; index: number; p
   }
 }
 
-async function startTrack(track: Track, queue: Track[], index: number, resumeAt = 0) {
+async function startTrack(
+  track: Track,
+  queue: Track[],
+  index: number,
+  resumeAt = 0,
+  opts: { forceFreshResolve?: boolean } = {},
+) {
   const token = ++resolveToken;
   const store = usePlayerStore.getState();
   dropPreload();
@@ -739,6 +854,9 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
   streamKicks = 0;
   autoResumes = 0;
   userPauseAt = 0;
+  lastWatchdogPos = -1;
+  freshResolves = 0;
+  recoveryInFlight = false;
   clearColdStart();
   coldRequeued = false;
   coldFreshResolved = false;
@@ -798,7 +916,11 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
       // server caches would otherwise keep serving the same dead/wrong
       // answer on every retap.
       const wasUnplayable = Boolean(store.unplayable[track.id]);
-      resolved = await resolveAudio(track, wasUnplayable);
+      // A resume-recovery start (expired url mid-session) must not hand the
+      // memoised dead source back to itself.
+      resolved = await resolveAudio(track, wasUnplayable || opts.forceFreshResolve, {
+        failedUrl: opts.forceFreshResolve ? usePlayerStore.getState().resolved?.audioUrl : undefined,
+      });
     }
     if (token !== resolveToken) return; // user skipped ahead while resolving
 
@@ -999,6 +1121,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       disarmStallWatchdog();
       cancelKickFallback();
       clearColdStart();
+      lastWatchdogPos = -1; // progress tracking restarts with this source
       failureStreak = 0;
       const id = usePlayerStore.getState().current?.id;
       if (id) markPlayable(id);
@@ -1039,15 +1162,21 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       // reopened).
       const position = el.currentTime || 0;
       const track = state.current;
+      if (recoveryInFlight) return; // the running recovery owns the swap
+      recoveryInFlight = true;
       void (async () => {
         try {
-          const resolved = await resolveAudio(track, true);
+          // Name the dead url: the server must hand back a DIFFERENT source.
+          const resolved = await resolveAudio(track, true, { failedUrl: state.resolved?.audioUrl });
           if (usePlayerStore.getState().current?.id !== track.id) return;
           loadSource(audioSourceFor(resolved, track), usePlayerStore.getState().isPlaying);
           el.currentTime = position;
+          // Same play-intent rule as freshResolveRecover: the dead source's
+          // element pause already flipped isPlaying — a user pause is the
+          // only reason to stay paused after the swap.
           const still = usePlayerStore.getState();
+          resumeAfterSwap(el, still.isPlaying || Date.now() - userPauseAt > 2500);
           if (still.isPlaying) {
-            await el.play().catch(() => set({ isPlaying: false, status: "paused" }));
             set({ resolved, status: "playing", error: null });
             setMediaPlaybackState("playing");
           } else {
@@ -1063,6 +1192,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
             status: "error",
           });
           setMediaPlaybackState("paused");
+        }
+        finally {
+          recoveryInFlight = false;
         }
       })();
     });
@@ -1158,8 +1290,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         // The signed CDN URL expired while the app was in the background.
         // Some mobile browsers report this as a play() rejection without an
         // element error event — recover by fully re-resolving the SAME track
-        // at the same position instead of silently staying paused.
-        void startTrack(track, queue, index, position);
+        // at the same position (a genuinely fresh source, never the memoised
+        // dead url) instead of silently staying paused.
+        void startTrack(track, queue, index, position, { forceFreshResolve: true });
       });
   },
 

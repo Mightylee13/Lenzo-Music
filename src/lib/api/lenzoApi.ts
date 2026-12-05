@@ -130,6 +130,8 @@ interface LenzoSearchResult {
     id?: string | null;
     name?: string | null;
     type?: string | null;
+    /** Newer payloads send the release kind here ("Album"/"Single"/"EP"). */
+    albumType?: string | null;
     year?: string | null;
     image?: string | null;
     artists?: { id?: string | null; name?: string | null }[] | null;
@@ -193,7 +195,10 @@ export async function lenzoSearch(q: string, limit = 24, offset = 0): Promise<Se
         artistId,
         artwork: row.image || "",
         year: row.year ? parseInt(row.year, 10) || undefined : undefined,
-        type: albumTypeLower(row.type),
+        // Older payloads used `type`, newer ones `albumType` (capitalized —
+        // albumTypeLower normalizes). Missing both must NOT collapse every
+        // EP/single into "Album".
+        type: albumTypeLower(row.type ?? row.albumType),
         trackCount: 0,
         duration: 0,
         source: "spotify",

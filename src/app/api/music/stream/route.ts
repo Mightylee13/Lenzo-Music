@@ -90,6 +90,7 @@ async function reResolve(
   providerUrl: string | null,
   title: string | null,
   artist: string | null,
+  failedYt: string | null = null,
 ): Promise<Response | null> {
   const fail = (reason: string): Response | null => {
     console.error(`[stream] rescue bailed: ${reason}`);
@@ -115,6 +116,13 @@ async function reResolve(
     if (audio.audioUrl.startsWith("/api/music/stream")) {
       const inner = new URL(audio.audioUrl, request.url);
       const yt = inner.searchParams.get("yt");
+      // LOOP GUARD: the engine just failed for THIS video id (that is why
+      // the rescue is running). Redirecting the browser back to the same
+      // yt re-enters the same dead engine call — an infinite 307 chain the
+      // browser surfaces as ERR_TOO_MANY_REDIRECTS after ~20s of retries.
+      // Bail instead: the honest 502 lets the client's recovery ladder
+      // force a resolve that names the failure and picks another source.
+      if (failedYt && yt && yt === failedYt) return fail(`same-dead-yt:${yt}`);
       if (yt && YT_ID_RE.test(yt)) {
         const rebuilt = new URL("/api/music/stream", request.url);
         rebuilt.searchParams.set("yt", yt);
@@ -133,7 +141,12 @@ async function reResolve(
     // A direct (non-proxied) audio url — redirect to it through the proxy.
     const target = new URL(audio.audioUrl);
     if (target.protocol !== "https:" || !hostAllowed(target.hostname)) return fail(`bad-target:${target.protocol}://${target.hostname}`);
-    return NextResponse.redirect(new URL(rebuildStreamUrl(audio.audioUrl, trackId, providerUrl, title, artist), request.url), 307);
+    // LOOP GUARD (direct form): never redirect a `url=` request back to the
+    // exact same url it already failed on.
+    const redirected = new URL(rebuildStreamUrl(audio.audioUrl, trackId, providerUrl, title, artist), request.url);
+    const incomingUrlParam = new URL(request.url).searchParams.get("url");
+    if (incomingUrlParam && incomingUrlParam === audio.audioUrl) return fail("same-dead-url");
+    return NextResponse.redirect(redirected, 307);
   } catch (err) {
     return fail(`resolve-failed:${err instanceof Error ? err.message : "unknown"}`);
   }
@@ -182,8 +195,10 @@ export async function GET(request: Request) {
     // those URLs are engine-trusted and skip the static allow-list.
     const audio = (await engineYtAudio(ytId)) ?? (await engineYtAudio(ytId, true));
     if (!audio) {
-      // Re-resolve through the track registry / provider link instead.
-      const recovered = await reResolve(request, trackId, providerUrl, title, artist);
+      // Re-resolve through the track registry / provider link instead —
+      // naming the dead video id so the rescue can never bounce the
+      // browser back to the same failed yt (redirect loop).
+      const recovered = await reResolve(request, trackId, providerUrl, title, artist, ytId);
       if (recovered) return recovered;
       return NextResponse.json({ error: "No clear audio available for this track" }, { status: 502 });
     }
