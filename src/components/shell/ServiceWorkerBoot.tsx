@@ -23,11 +23,23 @@ export default function ServiceWorkerBoot() {
     let registration: ServiceWorkerRegistration | null = null;
 
     const promoteIfIdle = () => {
-      const playing = usePlayerStore.getState().isPlaying;
+      const s = usePlayerStore.getState();
       const waiting = registration?.waiting;
-      if (!playing && waiting) {
-        waiting.postMessage({ type: "SKIP_WAITING" });
+      if (!waiting) return;
+      // NEVER swap workers while the player is doing anything with a
+      // stream: the new worker kills every fetch the old one was piping,
+      // including the live audio request — a swap mid-resolve or
+      // mid-recovery is exactly the "played, then paused forever" bug.
+      if (s.status === "resolving" || s.seeking) return;
+      if (s.isPlaying) return;
+      const a = document.querySelector("audio") as HTMLAudioElement | null;
+      if (a && a.src) {
+        if (!a.paused) return; // element active even if the store lagged
+        // Paused but still re-buffering (stall auto-resume in flight):
+        // the pending play() depends on this worker's fetch.
+        if (a.readyState < 3 && !a.ended) return;
       }
+      waiting.postMessage({ type: "SKIP_WAITING" });
     };
 
     const register = () => {

@@ -883,7 +883,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // snapshot is only seconds old and the song WAS playing (the sign of
     // an accidental reload, e.g. a navigation that fell back), resume
     // playing right away instead of coming back paused: a tap that
-    // navigates must never stop the music.
+    // navigates must never stop the music. isPlaying stays false until
+    // the audio element actually fires "playing" — claiming play state
+    // before there is audio just shows a fake play icon that collapses
+    // back to pause when the resolve fails.
     const restored = loadSessionSnapshot();
     if (restored && !get().current) {
       const freshReload = restored.playing && Date.now() - restored.at < 20_000;
@@ -894,7 +897,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           index: restored.index,
           progress: restored.position,
           status: "resolving",
-          isPlaying: true,
         });
         void startTrack(restored.track, restored.queue, restored.index, restored.position);
       } else {
