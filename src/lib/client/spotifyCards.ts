@@ -33,14 +33,32 @@ export function spotifyCardTrack(card: SpotifyCard): Track {
   } as unknown as Track;
 }
 
-/** In-app link for a card: artists open their page, albums their release. */
+/** In-app link for a card: artists open their page, albums their release,
+    Spotify-made playlists (radio/chart mixes) their mix page. */
 export function spotifyCardHref(card: SpotifyCard): string | null {
   if (card.type === "artist" && card.id) return `/artists/${card.id}`;
   if (card.type === "album" || card.type === "single" || card.type === "ep") {
-    // The catalogue keys releases by slug(title-artist); without the
-    // artist in the subtitle the key cannot be trusted — search instead.
-    if (card.subtitle) return `/albums/al_${slug(`${card.title}-${card.subtitle}`)}`;
+    // Home-feed subtitles read "Morgan Wallen • Album" — the artist is the
+    // part before the bullet; the suffix would poison the catalogue key.
+    const artist = card.subtitle?.includes("•")
+      ? (card.subtitle.split("•")[0] ?? "").trim()
+      : card.subtitle;
+    if (artist) return `/albums/al_${slug(`${card.title}-${artist}`)}`;
     return `/search?q=${encodeURIComponent(card.title)}`;
   }
+  if (card.type === "playlist") {
+    // Radio/chart cards are real Spotify playlists — lenzo's music playlist
+    // endpoint serves their full track lists, so they open, not search.
+    const fromUrl = /playlist\/([A-Za-z0-9]+)/.exec(card.url ?? "")?.[1];
+    const id = fromUrl ?? (card.id ? normalizePlaylistId(card.id) : null);
+    if (id) return `/mix/${id}`;
+  }
   return null;
+}
+
+/** Spotify playlist ids are 22-char base62; accept spotify:playlist: uris too. */
+function normalizePlaylistId(id: string): string | null {
+  const m = /playlist:([A-Za-z0-9]+)/.exec(id);
+  const candidate = m?.[1] ?? id;
+  return /^[A-Za-z0-9]{16,30}$/.test(candidate) ? candidate : null;
 }

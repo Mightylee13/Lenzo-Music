@@ -160,6 +160,7 @@ function cacheResolved(trackId: string, audio: ResolvedAudio): void {
     if (oldest !== undefined) resolvedCache.delete(oldest);
   }
   resolvedCache.set(trackId, audio);
+  memoMintedAt.set(trackId, Date.now());
 }
 
 /** Seconds before track end at which the next track starts loading. */
@@ -500,6 +501,10 @@ async function maybePreloadNext(): Promise<void> {
   dropPreload();
   preloadKey = key;
 
+  // The byte preload covers the immediate next track; link-warm the run
+  // after it so a double skip also starts fast.
+  warmTracks(state.queue.filter((t, i) => i !== nextIndex && i > nextIndex));
+
   try {
     const resolved = await resolveAudio(nextTrack, false, { prefetch: true });
     const src = audioSourceFor(resolved, nextTrack);
@@ -526,6 +531,48 @@ async function maybePreloadNext(): Promise<void> {
 
 /** Client-side memo so skipping back never re-hits the API. */
 const inflight = new Map<string, Promise<ResolvedAudio>>();
+
+/** When each memo entry was minted. Lenzo's stream tunnels die ~80s after
+    they are created, so a memo older than that points at a dead url — the
+    "tap again and it loads all over again" bug. Entries older than the
+    tunnel lifetime stay valid ONLY while the song's bytes sit in the
+    device cache (the service worker serves those without the tunnel). */
+const memoMintedAt = new Map<string, number>();
+const MEMO_FRESH_MS = 60_000;
+/** Lenzo tunnels die ~80s after they are minted — a memo entry in its last
+    20-40s still "works" (the stream proxy recovers a dead upstream), but
+    handing it out on a retap risks the dying-tunnel stall. Past this age a
+    retap plays the memo AND silently re-mints in the background, so the
+    next tap always finds a young tunnel. */
+const MEMO_REMINT_MS = 40_000;
+const remintInflight = new Set<string>();
+
+/** Lenzo's signed stream tunnels are the only short-lived resolve answers. */
+function isTunnelAudio(url: string | undefined): boolean {
+  return Boolean(url && url.includes("/api/spotify/stream"));
+}
+
+/** Background re-mint: resolve fresh (new tunnel) and refresh the memo. */
+function remintTrack(track: Track, key: string): void {
+  if (remintInflight.has(key)) return;
+  remintInflight.add(key);
+  void resolveAudio(track, true)
+    .catch(() => undefined)
+    .finally(() => remintInflight.delete(key));
+}
+
+async function hasDeviceAudio(track: Track): Promise<boolean> {
+  try {
+    if (typeof caches === "undefined") return false;
+    const id = encodeURIComponent(track.id);
+    return Boolean(
+      (await caches.match(`/__audio__/${id}__q${getAudioQuality()}`)) ??
+        (await caches.match(`/__audio__/${id}`)),
+    );
+  } catch {
+    return false;
+  }
+}
 
 /* ---------- offline / playability helpers ---------- */
 
@@ -649,7 +696,24 @@ export async function resolveAudio(
 ): Promise<ResolvedAudio> {
   const key = memoKey(track);
   const cached = resolvedCache.get(key);
-  if (cached && !force) return cached;
+  if (cached && !force) {
+    const minted = memoMintedAt.get(key) ?? 0;
+    const memoAge = Date.now() - minted;
+    if (memoAge < MEMO_FRESH_MS) {
+      // Aging lenzo tunnel: play the memo now, refresh it for next time.
+      if (memoAge > MEMO_REMINT_MS && isTunnelAudio(cached.audioUrl) && !opts.prefetch) {
+        remintTrack(track, key);
+      }
+      return cached;
+    }
+    // Stale memo: the signed url inside it likely expired. The service
+    // worker's stored copy of the song still plays instantly, so only
+    // byte-less tracks fall through to a fresh resolve here — the retap
+    // of a played song stays instant, everything else re-mints cleanly.
+    if (await hasDeviceAudio(track)) return cached;
+    resolvedCache.delete(key);
+    memoMintedAt.delete(key);
+  }
 
   const pending = inflight.get(key);
   // A click landing on a track whose resolution is already under way
@@ -699,6 +763,7 @@ export function forgetResolvedTrack(trackId: string): void {
   if (!trackId) return;
   for (const key of [trackId, ...AUDIO_QUALITIES.map((q) => `${trackId}:q${q}`)]) {
     resolvedCache.delete(key);
+    memoMintedAt.delete(key);
     const pending = inflight.get(key);
     if (pending) {
       void pending.catch(() => undefined);
@@ -727,6 +792,48 @@ function abortPrefetches(): void {
 }
 
 const prefetching = new Set<string>();
+
+/* ---------- tunnel warming ----------
+   Lenzo mints its stream link when /warm is called and keeps it alive
+   ~80s; the winning video id is remembered ~6h. Warming a track's link
+   just before the listener taps it turns a 5-20s cold start into ~1-3s.
+   Link-only: no audio bytes, no data cost. */
+
+const warmAt = new Map<string, number>();
+const WARM_COOLDOWN_MS = 75_000;
+
+function spotifyPlayUrlFor(track: Track): string | null {
+  if (track.url && /^https:\/\/open\.spotify\.com\//.test(track.url)) return track.url;
+  const raw =
+    track.providerId ??
+    (/^tr_sp_(.+)$/.exec(track.id)?.[1] ?? null);
+  return raw ? `https://open.spotify.com/track/${raw}` : null;
+}
+
+/**
+ * Ask the server to pre-mint lenzo's stream link for a track. Fire and
+ * forget — a failure here changes nothing, the play path still resolves
+ * the slow way. Cooldown per track+quality keeps repeat renders of the
+ * same list from hammering the endpoint.
+ */
+export function warmTrack(track: Track): void {
+  if (!track || isOffline()) return;
+  if (!/^tr_sp_/.test(track.id) && !track.url?.includes("open.spotify.com")) return;
+  const url = spotifyPlayUrlFor(track);
+  if (!url) return;
+  const key = `${track.id}:q${getAudioQuality()}`;
+  const last = warmAt.get(key) ?? 0;
+  if (Date.now() - last < WARM_COOLDOWN_MS) return;
+  warmAt.set(key, Date.now());
+  void fetch(`/api/music/warm?url=${encodeURIComponent(url)}&q=${getAudioQuality()}`).catch(
+    () => undefined,
+  );
+}
+
+/** Warm a small run of upcoming tracks (queue continuation). */
+export function warmTracks(tracks: Track[]): void {
+  for (const t of tracks.slice(0, 3)) warmTrack(t);
+}
 
 /**
  * Warms resolution for the first few tracks of a visible list in the
@@ -1084,23 +1191,35 @@ async function startTrack(
       if (audio.readyState >= 1) restore();
       else audio.addEventListener("loadedmetadata", restore, { once: true });
     }
-    usePlayerStore.setState({ status: "playing", isPlaying: true });
+    // Honest play state: the "playing" flip happens ONLY in the element's
+    // "playing" handler — the moment real audio flows. Claiming it here,
+    // while the element may still be stuck on a source that never loads,
+    // is the fake play-then-pause bounce the user sees when a source dies.
+    // Status stays "resolving" (spinner) through buffering, exactly like
+    // the stall path already treats a waiting element.
+    usePlayerStore.setState({ status: "resolving" });
 
     updateMediaSession(track, resolved);
 
     // Start resolving the next queue entry right away — a converter takes
     // several seconds, which is longer than the idle gap before "ended" if
     // the listener skips early. Resolution warms the client cache; the byte
-    // preload keeps its own window (PRELOAD_AHEAD_SEC).
+    // preload keeps its own window (PRELOAD_AHEAD_SEC). The entries after
+    // next get link-only warms so they are ~1-3s starts too when the
+    // listener skips twice.
     void (async () => {
       if (token !== resolveToken) return;
-      const ni = computeNextIndex(usePlayerStore.getState(), true);
-      if (ni === null) return;
-      const nt = usePlayerStore.getState().queue[ni];
-      if (!nt) return;
-      try {
-        await resolveAudio(nt, false, { prefetch: true });
-      } catch { /* skip path handles it */ }
+      const state = usePlayerStore.getState();
+      const ni = computeNextIndex(state, true);
+      if (ni !== null) {
+        const nt = state.queue[ni];
+        if (nt) {
+          try {
+            await resolveAudio(nt, false, { prefetch: true });
+          } catch { /* skip path handles it */ }
+        }
+      }
+      warmTracks(state.queue.filter((t, i) => i !== ni && i > index && t.id !== track.id));
     })();
   } catch (err) {
     if (token !== resolveToken) return;

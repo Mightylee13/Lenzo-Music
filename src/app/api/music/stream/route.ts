@@ -222,15 +222,25 @@ export async function GET(request: Request) {
 
   const rangeHeader = request.headers.get("range");
   let upstream: Response;
+  // Bounded CONNECT: a dead upstream that HANGS (lenzo tunnels killed
+  // mid-life sometimes never answer) must not hold this response open
+  // forever — the element would sit silent with no error to recover from
+  // (the exact "tapped again and it never played" stall). Abort only the
+  // header wait; once headers arrive the body streams unbounded.
+  const connectCtl = new AbortController();
+  const connectTimer = setTimeout(() => connectCtl.abort(), 8000);
   try {
     upstream = await fetch(parsed.toString(), {
       headers: rangeHeader ? { Range: rangeHeader } : undefined,
       cache: "no-store",
+      signal: connectCtl.signal,
     });
   } catch {
     const recovered = await reResolve(request, trackId, providerUrl, title, artist);
     if (recovered) return recovered;
     return NextResponse.json({ error: "Upstream audio unavailable" }, { status: 502 });
+  } finally {
+    clearTimeout(connectTimer);
   }
   if (!upstream.ok && upstream.status !== 206 || !upstream.body) {
     // Signed url most likely expired mid-life — recover by provider link.

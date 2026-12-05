@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { slug } from "@/lib/api/normalizers";
 import type { Artist, Track } from "@/types";
 
 /**
@@ -37,6 +38,62 @@ interface PersonalizedRow {
 const memo = new Map<string, { at: number; value: { rows: PersonalizedRow[] } }>();
 const MEMO_TTL = 30 * 60_000;
 const MAX_ARTISTS = 12;
+
+/* ---------- global new releases (lenzo browse-section) ----------
+   "Recent releases" must show what's actually NEW on Spotify — new
+   albums across the catalogue — not only the picked artists' discs.
+   lenzo's new-releases section carries them with artist subtitles. */
+
+interface GlobalRelease {
+  id: string;
+  title: string;
+  artwork: string;
+  artist: string;
+  year?: number;
+  type?: string;
+}
+
+let globalReleasesMemo: { at: number; value: GlobalRelease[] } | null = null;
+
+async function fetchGlobalReleases(): Promise<GlobalRelease[]> {
+  if (globalReleasesMemo && Date.now() - globalReleasesMemo.at < MEMO_TTL) return globalReleasesMemo.value;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    const res = await fetch("https://lenzo-api-860w.onrender.com/api/spotify/browse-section?id=new-releases", {
+      headers: { Accept: "application/json" },
+      signal: ctrl.signal,
+      cache: "no-store",
+    });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error(String(res.status));
+    const payload = (await res.json()) as {
+      result?: { sections?: Array<{ items?: Array<{ type?: string; id?: string; title?: string; subtitle?: string | null; image?: string | null }> }> };
+    };
+    const out: GlobalRelease[] = [];
+    const seen = new Set<string>();
+    for (const section of payload?.result?.sections ?? []) {
+      for (const item of section.items ?? []) {
+        if (item.type !== "album" || !item.id || !item.title || seen.has(item.id)) continue;
+        seen.add(item.id);
+        const artist = (item.subtitle ?? "").split(" • ")[0].trim() || "Various Artists";
+        out.push({
+          // Same al_<slug(title-artist)> key the catalogue uses, so the
+          // album page re-searches and opens the real release.
+          id: `al_${slug(`${item.title}-${artist}`)}`,
+          title: item.title,
+          artwork: item.image ?? "",
+          artist,
+        });
+      }
+    }
+    const value = out.slice(0, 14);
+    if (value.length) globalReleasesMemo = { at: Date.now(), value };
+    return value;
+  } catch {
+    return globalReleasesMemo?.value ?? [];
+  }
+}
 
 /** Day-stable rotation: the same list reads differently every day. */
 function rotate<T>(arr: T[], by: number): T[] {
@@ -97,7 +154,7 @@ export async function GET(request: Request) {
   // followed artists the old 2-tracks-per-artist slices never reached the
   // row minimum and the shelves silently vanished. 5+4+deep per artist
   // keeps one-artist users fully served and mixes well for many.
-  const releases: NonNullable<PersonalizedRow["albums"]> = [];
+  const pickedReleases: NonNullable<PersonalizedRow["albums"]> = [];
   for (const p of valid) {
     const tracks = (p.tracks ?? []).filter((t) => t && t.id && t.title);
     if (tracks.length) {
@@ -107,11 +164,22 @@ export async function GET(request: Request) {
     }
     for (const al of p.albums ?? []) {
       if (al && al.id && al.title && al.artwork) {
-        releases.push({ id: al.id, title: al.title, artwork: al.artwork, artist: al.artist, year: al.year, type: al.type });
+        pickedReleases.push({ id: al.id, title: al.title, artwork: al.artwork, artist: al.artist, year: al.year, type: al.type });
       }
     }
   }
-  releases.sort((a, b) => (Number(b.year) || 0) - (Number(a.year) || 0));
+  // Recent releases lead with the catalogue's actual new music (global
+  // new-releases section); the picked artists' own discs follow, so a
+  // followed artist's EP still shows even when it isn't charting.
+  const globalReleases = await fetchGlobalReleases();
+  const seenReleaseIds = new Set<string>();
+  const releases: NonNullable<PersonalizedRow["albums"]> = [];
+  for (const al of [...globalReleases, ...pickedReleases.sort((a, b) => (Number(b.year) || 0) - (Number(a.year) || 0))]) {
+    if (seenReleaseIds.has(al.id)) continue;
+    seenReleaseIds.add(al.id);
+    releases.push(al);
+    if (releases.length >= 14) break;
+  }
 
   const picked = new Set(ids);
   const fansAlsoLike: Artist[] = [];

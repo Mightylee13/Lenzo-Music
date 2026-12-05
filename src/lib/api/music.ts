@@ -24,6 +24,7 @@ import {
   engineResolve,
   engineSearchRaw,
   engineTrackToTrack,
+  engineYtAudio,
   type EngineAlbum,
   type EngineArtist,
   type EngineResolution,
@@ -165,6 +166,9 @@ function invalidate(prefix: string) {
 // in-memory, so a dev-server module reload or a restart resets them.
 const SEARCH_TTL = 5 * 60 * 1000;
 const RESOLVE_TTL = 20 * 60 * 1000;
+/** Lenzo mints its stream tunnel at request time and expires it ~80s later —
+    never cache a tunnel-backed answer longer than one tunnel lifetime. */
+const TUNNEL_RESOLVE_TTL = 75 * 1000;
 
 /**
  * 0..130 — how strongly a text matches the query (slug-normalised).
@@ -1093,6 +1097,9 @@ async function resolveViaEngine(track: Track, force = false): Promise<ResolvedAu
     // so playback is correct by definition; the title guard is for
     // search-matched picks only.
     if (!track.id.startsWith("tr_yt_") && !identityMatches(track, resolved)) throw new Error("engine audio identity mismatch");
+    // Byte-proof the host's stream endpoint before this attempt may win —
+    // the same guarantee the local path enforces below.
+    if (!(await probeAudioUrl(resolved.audioUrl, 3000)).ok) throw new Error("engine host stream serves no bytes");
     return resolved;
   }
   const res = await engineResolve({ title: track.title, artist: track.artist, durationSec: track.duration || undefined }, force, { prove: true });
@@ -1107,6 +1114,17 @@ async function resolveViaEngine(track: Track, force = false): Promise<ResolvedAu
   // The engine's judge already enforces title coverage; this double-checks
   // the handed-back YouTube title against the listed track before it plays.
   if (!identityMatches(track, resolved)) throw new Error("engine audio identity mismatch");
+  // Byte-proof the hand-off before it can win the race: the pick was
+  // "proven" engine-side, but the stream route re-resolves googlevideo
+  // from THIS instance at play time — and when that fetch hangs or 403s
+  // (bot-blocked egress IP), the element sits silent for ~4s before the
+  // recovery ladder even starts. Resolve the exact url the stream route
+  // will serve (instance-cached, so play time reuses this resolution) and
+  // pull 2KiB through it. A dead pick throws here, the hedged race falls
+  // through to the next attempt (warm lenzo), and the device never sees it.
+  const handoff = (await engineYtAudio(res.videoId)) ?? (await engineYtAudio(res.videoId, true));
+  if (!handoff?.url) throw new Error("engine stream did not resolve");
+  if (!(await probeAudioUrl(handoff.url, 2500)).ok) throw new Error("engine stream serves no bytes");
   return resolved;
 }
 
@@ -1137,7 +1155,16 @@ export async function resolveTrack(track: Track, force = false, quality = "256",
   const key = `resolve:${identity}:q${q}`;
   if (force) invalidate(key);
 
-  return cached<ResolvedAudio>(key, RESOLVE_TTL, async () => {
+  // Spotify rows resolve through lenzo's signed stream tunnels, which the
+  // upstream mints at request time and kills after ~80 seconds. Caching
+  // those answers for the full RESOLVE_TTL handed back dead urls for most
+  // of twenty minutes — the exact "tap a song, it loads, dies, must tap
+  // again" bug. Tunnel-backed resolves live for one tunnel lifetime;
+  // engine/soundcloud urls (long-lived CDN links) keep the full TTL.
+  const spotifyRow = /^tr_sp_/.test(track.id) || track.source === "spotify" || (track.url ? isAllowedProviderUrl(track.url) && providerFor(track.url) === "spotify-v2" : false);
+  const ttl = spotifyRow ? TUNNEL_RESOLVE_TTL : RESOLVE_TTL;
+
+  return cached<ResolvedAudio>(key, ttl, async () => {
     // A SoundCloud set (EP/album upload) is a release, not a song: there is
     // no single audio file to stream, and title-matching it against Spotify
     // would play a completely different song. Refuse honestly instead.

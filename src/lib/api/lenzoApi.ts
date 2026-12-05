@@ -156,7 +156,10 @@ export async function lenzoSearch(q: string, limit = 24, offset = 0): Promise<Se
   // paged callers can never build a 400 URL.
   const capped = Math.min(50, Math.max(1, Math.round(limit)));
   const start = Math.max(0, Math.round(offset) || 0);
-  const url = `${LENZO_API_BASE}/api/spotify/search?q=${encodeURIComponent(term)}&limit=${capped}&offset=${start}`;
+  // warm=1: lenzo pre-mints stream links for the top 3 results in the
+  // background, so playing one of them right after skips the 5-20s cold
+  // resolve and starts in ~1-3s. Costs lenzo nothing at answer time.
+  const url = `${LENZO_API_BASE}/api/spotify/search?q=${encodeURIComponent(term)}&limit=${capped}&offset=${start}&warm=1`;
   const payload = await fetchJson<LenzoSearchResponse>(url, SEARCH_TIMEOUT_MS);
   const data = payload?.result ?? {};
 
@@ -695,5 +698,32 @@ export async function lenzoSearchSuggest(q: string): Promise<LenzoSuggestion[]> 
     return list.filter((s) => s && typeof s.text === "string" && s.text.trim()).slice(0, 10);
   } catch {
     return [];
+  }
+}
+
+/* ============================================================
+   WARM — lenzo /api/spotify/warm: pre-mint a track's stream
+   link in the background so the first play starts in ~1-3s
+   instead of 5-20s. Link only, no audio bytes. The link lives
+   ~80s; the winning video id is remembered ~6h.
+   ============================================================ */
+
+/**
+ * Pre-mint the stream link for one track. `url` must be a full
+ * open.spotify.com/track/… link (lenzo rejects bare ids here).
+ * Resolves true when lenzo accepted the warm job; never throws.
+ */
+export async function warmLenzoTrack(url: string, quality = "256"): Promise<boolean> {
+  const target = String(url || "").trim();
+  if (!/^https:\/\/open\.spotify\.com\/track\//.test(target)) return false;
+  const q = quality === "320" || quality === "96" || quality === "64" ? quality : "256";
+  try {
+    await fetchJson(
+      `${LENZO_API_BASE}/api/spotify/warm?url=${encodeURIComponent(target)}&quality=${q}`,
+      6000,
+    );
+    return true;
+  } catch {
+    return false;
   }
 }

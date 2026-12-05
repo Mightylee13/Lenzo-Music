@@ -35,13 +35,22 @@ export function BottomNav() {
           <Link
             key={tab.href}
             href={tab.href}
-            // Re-entering Search restores the last query straight into the
-            // URL, so the results view is back before the first paint.
+            // Re-entering Search returns to where the user left it: the
+            // album/artist they opened from search (30-min shelf life),
+            // else the last query with its results, before first paint.
             onClick={() => {
-              if (tab.href !== "/search") return;
+              if (tab.href !== "/search" || pathname.startsWith("/search")) return;
               try {
+                const tabRaw = sessionStorage.getItem("lenzo.search.tab");
+                if (tabRaw) {
+                  const entry = JSON.parse(tabRaw) as { p?: string; at?: number };
+                  if (entry?.p && typeof entry.at === "number" && Date.now() - entry.at <= 30 * 60_000) {
+                    router.push(entry.p);
+                    return;
+                  }
+                }
                 const last = sessionStorage.getItem("lenzo.search.last");
-                if (last && !pathname.startsWith("/search")) {
+                if (last) {
                   router.push(`/search?q=${encodeURIComponent(last)}`);
                 }
               } catch { /* private mode */ }

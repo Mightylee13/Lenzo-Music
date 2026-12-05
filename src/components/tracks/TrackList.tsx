@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { Heart, MoreHorizontal, Pause, Play } from "lucide-react";
 import Artwork from "@/components/ui/Artwork";
 import TrackSheet from "@/components/tracks/TrackSheet";
-import { usePlayerStore, prefetchTracks } from "@/lib/store/player";
+import { usePlayerStore, prefetchTracks, warmTrack } from "@/lib/store/player";
 import { useSession } from "@/lib/store/session";
 import { useUi } from "@/lib/store/ui";
 import { formatCount, formatDuration } from "@/lib/client/fetcher";
@@ -127,17 +127,20 @@ export default function TrackList({
   };
 
   // Warm the first few tracks as soon as the list is on screen:
-  // resolution only (no audio bytes, no data cost) — so tapping song #1-#3
-  // starts instantly, and #4+ inherit the normal next-track prefetch.
-  // Optionally trickles further into the list (albums/playlists pass a
-  // bigger warmLimit), one resolve at a time so the upstream only ever
-  // sees one background call beyond the opening burst.
+  // resolution for #1-2 (tapping them starts instantly) plus link-only
+  // warms for the first five — lenzo pre-mints those stream links so a
+  // tap within the tunnel's ~80s life starts in ~1-3s even without a
+  // full resolve. Deeper rows trickle one resolve at a time so the
+  // upstream only ever sees one background call beyond the opening burst.
   useEffect(() => {
     if (!tracks.length) return;
     const timers: ReturnType<typeof setTimeout>[] = [];
     const limit = Math.min(tracks.length, Math.max(3, warmLimit));
-    timers.push(setTimeout(() => void prefetchTracks(tracks, 3), 1200));
-    for (let i = 3; i < limit; i++) {
+    timers.push(setTimeout(() => void prefetchTracks(tracks, 2), 900));
+    for (let i = 0; i < Math.min(5, limit); i++) {
+      timers.push(setTimeout(() => warmTrack(tracks[i]), 300 + i * 300));
+    }
+    for (let i = 2; i < limit; i++) {
       timers.push(setTimeout(() => void prefetchTracks(tracks.slice(i), 1), 1200 + (i - 2) * 2600));
     }
     return () => timers.forEach(clearTimeout);

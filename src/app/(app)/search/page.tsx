@@ -79,13 +79,39 @@ function recentTrackFromItem(item: RecentItem): Track {
   const artist = item.sub?.includes("•") ? (item.sub.split("•").pop() ?? "").trim() : item.sub;
   return spotifyCardTrack({ type: "track", id: item.id, title: item.title, subtitle: artist || null, image: item.image });
 }
+
+/** Remember the last page OPENED FROM search (30-minute shelf life) so the
+    dock's Search tab can return to the album/artist the user was reading. */
+function rememberSearchTabPath(path: string): void {
+  if (!path.startsWith("/")) return;
+  try {
+    sessionStorage.setItem(SEARCH_TAB_KEY, JSON.stringify({ p: path, at: Date.now() }));
+  } catch { /* private mode */ }
+}
+
+function readSearchTabPath(): string | null {
+  try {
+    const raw = sessionStorage.getItem(SEARCH_TAB_KEY);
+    if (!raw) return null;
+    const entry = JSON.parse(raw) as { p?: string; at?: number };
+    if (!entry?.p || typeof entry.at !== "number" || Date.now() - entry.at > 30 * 60_000) return null;
+    return entry.p;
+  } catch {
+    return null;
+  }
+}
 const SCROLL_KEY = "lenzo.search.scroll";
 // Remembers the query across navigations so coming back (from an album,
 // artist or the dock's Search tab) restores the search instead of wiping it.
 const LASTQ_KEY = "lenzo.search.last";
 // Remembers the last RESULTS + scroll position so returning lands exactly
 // where the user left the list (e.g. after opening an album from search).
-const RESULTS_KEY = "lenzo.search.results";
+// v2: older cached payloads predate album release types (EP/Single) —
+// restoring them made every EP show "Album" until a hard refresh.
+const RESULTS_KEY = "lenzo.search.results.v2";
+// Remembers the last page OPENED FROM search (an album/artist the user was
+// reading) so the dock's Search tab returns there, not to a fresh search.
+const SEARCH_TAB_KEY = "lenzo.search.tab";
 const RESULTS_TTL_MS = 10 * 60_000;
 
 interface CachedResults {
@@ -192,10 +218,13 @@ function SearchInner() {
         const track = recentTrackFromItem(item);
         usePlayerStore.getState().playTrack(track, [track]);
       } else if (item.type === "album") {
+        rememberSearchTabPath(`/albums/${item.id}`);
         router.push(`/albums/${item.id}`);
       } else if (item.type === "artist") {
+        rememberSearchTabPath(`/artists/${item.id}`);
         router.push(`/artists/${item.id}`);
       } else {
+        rememberSearchTabPath(`/playlists/${item.id}`);
         router.push(`/playlists/${item.id}`);
       }
     },
@@ -342,6 +371,12 @@ function SearchInner() {
     return { text: text.slice(0, 6), tracks: tracks.slice(0, 6), entities: entities.slice(0, 4) };
   }, [localSuggestions, suggest.data]);
 
+  // The pinned suggest songs must not repeat in the full results below.
+  const pinnedTrackIds = useMemo(
+    () => new Set(live.tracks.map((r) => `tr_sp_${r.id ?? r.text}`)),
+    [live.tracks],
+  );
+
   return (
     <div className="flex flex-col gap-6 animate-fade-in">
       {/* Search bar */}
@@ -384,6 +419,7 @@ function SearchInner() {
                     sessionStorage.removeItem(LASTQ_KEY);
                     sessionStorage.removeItem(RESULTS_KEY);
                     sessionStorage.removeItem(SCROLL_KEY);
+                    sessionStorage.removeItem(SEARCH_TAB_KEY);
                   } catch { /* private mode */ }
                   router.replace("/search", { scroll: false });
                 }}
@@ -407,6 +443,7 @@ function SearchInner() {
                     sessionStorage.removeItem(LASTQ_KEY);
                     sessionStorage.removeItem(RESULTS_KEY);
                     sessionStorage.removeItem(SCROLL_KEY);
+                    sessionStorage.removeItem(SEARCH_TAB_KEY);
                   } catch { /* private mode */ }
                   router.replace("/search", { scroll: false });
                 }}
@@ -430,9 +467,10 @@ function SearchInner() {
         />
       )}
 
-      {/* Typing view: text completions lead at the top; the full catalogue
-          search streams in right below them, with the lighter suggest songs
-          covering the wait. No dropdown — everything happens on this page. */}
+      {/* Typing view: text completions lead at the top, the light suggest
+          songs sit right under them and STAY there, and the full catalogue
+          results stream in below without ever replacing what is already
+          on screen. */}
       {searching && (
         <div className="flex flex-col animate-fade-in">
           {live.text.length > 0 && (
@@ -443,49 +481,53 @@ function SearchInner() {
             </div>
           )}
 
+          {live.tracks.length > 0 && (
+            <section className="mt-4">
+              <h2 className="mb-1 px-1 text-lg font-bold text-ink">Songs</h2>
+              <LiveTrackRows rows={live.tracks} onRecent={rememberItem} />
+            </section>
+          )}
+
+          {live.entities.length > 0 && (
+            <section className="mt-4">
+              <h2 className="mb-1 px-1 text-lg font-bold text-ink">
+                {live.entities[0].type === "artist" ? "Artists" : live.entities[0].type === "album" ? "Albums" : "More"}
+              </h2>
+              <div className="flex flex-col">
+                {live.entities.map((row) => (
+                  <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} onRecent={rememberItem} />
+                ))}
+              </div>
+            </section>
+          )}
+
           {view?.results ? (
-            <SearchResultsView results={view.results} query={debounced} tracks={view.results.tracks} onRecent={rememberItem} />
+            <section className="mt-5">
+              <SearchResultsView
+                results={view.results}
+                query={debounced}
+                tracks={view.results.tracks}
+                onRecent={rememberItem}
+                excludeTrackIds={pinnedTrackIds}
+              />
+            </section>
           ) : results.error ? (
             <div className="mt-4">
               <ErrorState message={`${results.error} — try another source.`} onRetry={results.reload} />
             </div>
-          ) : (
-            <>
-              {live.tracks.length > 0 && (
-                <section className="mt-4">
-                  <h2 className="mb-1 px-1 text-lg font-bold text-ink">Songs</h2>
-                  <LiveTrackRows rows={live.tracks} onRecent={rememberItem} />
-                </section>
-              )}
-
-              {live.entities.length > 0 && (
-                <section className="mt-4">
-                  <h2 className="mb-1 px-1 text-lg font-bold text-ink">
-                    {live.entities[0].type === "artist" ? "Artists" : live.entities[0].type === "album" ? "Albums" : "More"}
-                  </h2>
-                  <div className="flex flex-col">
-                    {live.entities.map((row) => (
-                      <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} onRecent={rememberItem} />
-                    ))}
+          ) : live.tracks.length === 0 && live.entities.length === 0 && (results.loading || suggest.loading) ? (
+            <div className="mt-4 flex flex-col gap-3">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div key={i} className="flex items-center gap-3 px-2">
+                  <div className="size-12 shrink-0 animate-pulse rounded-lg bg-white/8" />
+                  <div className="flex flex-1 flex-col gap-2">
+                    <div className="h-3 w-2/5 animate-pulse rounded bg-white/8" />
+                    <div className="h-3 w-1/4 animate-pulse rounded bg-white/8" />
                   </div>
-                </section>
-              )}
-
-              {live.tracks.length === 0 && live.entities.length === 0 && (results.loading || suggest.loading) && (
-                <div className="mt-4 flex flex-col gap-3">
-                  {Array.from({ length: 4 }).map((_, i) => (
-                    <div key={i} className="flex items-center gap-3 px-2">
-                      <div className="size-12 shrink-0 animate-pulse rounded-lg bg-white/8" />
-                      <div className="flex flex-1 flex-col gap-2">
-                        <div className="h-3 w-2/5 animate-pulse rounded bg-white/8" />
-                        <div className="h-3 w-1/4 animate-pulse rounded bg-white/8" />
-                      </div>
-                    </div>
-                  ))}
                 </div>
-              )}
-            </>
-          )}
+              ))}
+            </div>
+          ) : null}
         </div>
       )}
     </div>
@@ -493,6 +535,51 @@ function SearchInner() {
 }
 
 /* ---------- pieces ---------- */
+
+/** Green tick for artists lenzo confirms as verified. Results arrive a
+    beat after the rows paint — the badge pops in without moving layout. */
+const verifiedCache = new Map<string, boolean>();
+function useArtistVerified(artistIdsKey: string): Record<string, boolean> {
+  const [map, setMap] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    const ids = artistIdsKey
+      .split(",")
+      .map((id) => id.replace(/^ar_sp_/, ""))
+      .filter((id) => /^[A-Za-z0-9]{22}$/.test(id));
+    const missing = [...new Set(ids)].filter((id) => !verifiedCache.has(id));
+    if (!missing.length) {
+      const known: Record<string, boolean> = {};
+      for (const id of ids) if (verifiedCache.has(id)) known[id] = verifiedCache.get(id)!;
+      setMap(known);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/music/artist-verified?ids=${encodeURIComponent(missing.join(","))}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as { verified?: Record<string, boolean> };
+        if (cancelled || !data.verified) return;
+        for (const [id, v] of Object.entries(data.verified)) verifiedCache.set(id, Boolean(v));
+        const known: Record<string, boolean> = {};
+        for (const id of ids) if (verifiedCache.has(id)) known[id] = verifiedCache.get(id)!;
+        setMap(known);
+      } catch { /* badge simply never appears */ }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [artistIdsKey]);
+  return map;
+}
+
+function VerifiedTick() {
+  return (
+    <svg viewBox="0 0 24 24" className="size-3.5 shrink-0 text-[#4cb3ff]" fill="currentColor" aria-label="Verified artist">
+      <path d="M12 2l2.4 2.1 3.1-.5 1 3 3 1-.5 3.1L23 12l-2 2.3.5 3.1-3 1-1 3-3.1-.5L12 22l-2.4-2.1-3.1.5-1-3-3-1 .5-3.1L1 12l2-2.3L2.5 6.6l3-1 1-3 3.1.5L12 2zm-1.2 13.6l5.3-5.3-1.4-1.4-3.9 3.9-1.9-1.9-1.4 1.4 3.3 3.3z" />
+    </svg>
+  );
+}
 
 /** Songs section of the LIVE typing view — straight from the suggest
     endpoint, playable through the existing player with next/prev context. */
@@ -569,6 +656,7 @@ function SuggestRowItem({ row, query, onCommit, onRecent }: { row: SuggestRow; q
     const remembered = { type: row.type as RecentKind, id: row.id ?? row.text, title: row.text, sub: subToBullets(row.sub), image: row.image ?? null };
     if (row.type === "artist" && row.id) {
       onRecent?.(remembered);
+      rememberSearchTabPath(`/artists/${row.id}`);
       router.push(`/artists/${row.id}`);
       return;
     }
@@ -581,11 +669,13 @@ function SuggestRowItem({ row, query, onCommit, onRecent }: { row: SuggestRow; q
     // never run another search for its title.
     if (row.type === "album" && row.id) {
       onRecent?.(remembered);
+      rememberSearchTabPath(`/albums/${row.id}`);
       router.push(`/albums/${row.id}`);
       return;
     }
     if (row.type === "playlist" && row.id) {
       onRecent?.(remembered);
+      rememberSearchTabPath(`/playlists/${row.id}`);
       router.push(`/playlists/${row.id}`);
       return;
     }
@@ -733,7 +823,7 @@ export function GenreGrid({ genres }: { genres?: { id: string; name: string; gra
   );
 }
 
-function SearchResultsView({ results, query, tracks, onRecent }: { results: SearchResults; query: string; tracks: Track[]; onRecent: (item: Omit<RecentItem, "at">) => void }) {
+function SearchResultsView({ results, query, tracks, onRecent, excludeTrackIds }: { results: SearchResults; query: string; tracks: Track[]; onRecent: (item: Omit<RecentItem, "at">) => void; excludeTrackIds?: Set<string> }) {
   const playTrack = usePlayerStore((s) => s.playTrack);
   const toggle = usePlayerStore((s) => s.toggle);
   const current = usePlayerStore((s) => s.current);
@@ -810,6 +900,9 @@ function SearchResultsView({ results, query, tracks, onRecent }: { results: Sear
 
   let order = 0;
   for (const t of tracks.slice(0, 25)) {
+    // Songs already pinned in the live suggest block above the results
+    // would appear twice — skip them here, the pinned rows stay put.
+    if (excludeTrackIds?.has(t.id)) continue;
     rows.push({
       kind: "song",
       id: t.id,
@@ -869,6 +962,11 @@ function SearchResultsView({ results, query, tracks, onRecent }: { results: Sear
   const best = rows[0]?.score ?? 0;
   const visible = best >= 90 ? rows.filter((r) => r.score > 10) : rows;
 
+  // Verified artists get their tick once lenzo confirms them — top four
+  // rows only, one shared request, cached for the session.
+  const verifiedKey = results.artists.slice(0, 4).map((a) => a.id).join(",");
+  const verified = useArtistVerified(verifiedKey);
+
   // One hero "Top result", then ONE mixed list — strongest matches first,
   // songs/albums/artists/playlists interleaved, no group headings. Score
   // alone still clusters equal-scoring rows by kind (all songs, then all
@@ -907,7 +1005,7 @@ function SearchResultsView({ results, query, tracks, onRecent }: { results: Sear
 
   return (
     <div className="flex flex-col gap-7">
-      {top && <TopResultCard row={top} isPlaying={currentIsPlaying} onRecent={onRecent} />}
+      {top && <TopResultCard row={top} isPlaying={currentIsPlaying} onRecent={onRecent} verified={top.kind === "artist" ? verified[top.id.replace(/^ar-/, "").replace(/^ar_sp_/, "")] : undefined} />}
 
       <div className="flex flex-col">
         {list.slice(0, 30).map((row) => {
@@ -950,12 +1048,18 @@ function SearchResultsView({ results, query, tracks, onRecent }: { results: Sear
             <Link
               key={row.id}
               href={href}
-              onClick={() => onRecent({ type: row.kind as RecentKind, id: cleanId, title: row.title, sub: subToBullets(row.subtitle), image: row.artwork })}
+              onClick={() => {
+                rememberSearchTabPath(href);
+                onRecent({ type: row.kind as RecentKind, id: cleanId, title: row.title, sub: subToBullets(row.subtitle), image: row.artwork });
+              }}
               className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
             >
               <Artwork src={row.artwork} seed={row.id} label={row.title} alt="" className={`size-11 shrink-0 object-cover ${row.round ? "rounded-full" : "rounded-lg"}`} loading="lazy" />
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-bold text-ink">{row.title}</span>
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="min-w-0 truncate text-sm font-bold text-ink">{row.title}</span>
+                  {row.kind === "artist" && verified[row.id.replace(/^ar-/, "").replace(/^ar_sp_/, "")] && <VerifiedTick />}
+                </span>
                 <span className="block truncate text-xs text-muted">{row.subtitle}</span>
               </span>
               <ChevronRight className="size-4 shrink-0 text-faint" />
@@ -968,7 +1072,7 @@ function SearchResultsView({ results, query, tracks, onRecent }: { results: Sear
 }
 
 /** The single highest-scoring result, presented Spotify-style. */
-function TopResultCard({ row, isPlaying, onRecent }: { row: { kind: string; id: string; title: string; subtitle: string; artwork: string; round?: boolean; track?: Track }; isPlaying: boolean; onRecent: (item: Omit<RecentItem, "at">) => void }) {
+function TopResultCard({ row, isPlaying, onRecent, verified }: { row: { kind: string; id: string; title: string; subtitle: string; artwork: string; round?: boolean; track?: Track }; isPlaying: boolean; onRecent: (item: Omit<RecentItem, "at">) => void; verified?: boolean }) {
   const playTrack = usePlayerStore((s) => s.playTrack);
   const toggle = usePlayerStore((s) => s.toggle);
   const isCurrentSong = row.kind === "song" && !!row.track;
@@ -987,6 +1091,7 @@ function TopResultCard({ row, isPlaying, onRecent }: { row: { kind: string; id: 
         <span className="block truncate text-[10px] font-bold uppercase tracking-[0.2em] text-muted">Top result</span>
         <span className="flex min-w-0 items-center gap-1.5">
           <span className="min-w-0 truncate text-sm font-extrabold tracking-tight text-ink">{row.title}</span>
+          {verified && <VerifiedTick />}
           {row.track?.explicit && <span className="shrink-0 rounded bg-white/10 px-1 text-[10px] font-bold text-muted">E</span>}
         </span>
         <span className="block truncate text-xs text-muted">{row.subtitle}</span>
@@ -1020,7 +1125,10 @@ function TopResultCard({ row, isPlaying, onRecent }: { row: { kind: string; id: 
   return (
     <Link
       href={row.kind === "artist" ? `/artists/${row.id.replace(/^ar-/, "")}` : `/albums/${row.id.replace(/^al-/, "")}`}
-      onClick={() => onRecent({ type: row.kind === "artist" ? "artist" : "album", id: row.id.replace(/^(ar|al)-/, ""), title: row.title, sub: subToBullets(row.subtitle), image: row.artwork })}
+      onClick={() => {
+        rememberSearchTabPath(row.kind === "artist" ? `/artists/${row.id.replace(/^ar-/, "")}` : `/albums/${row.id.replace(/^al-/, "")}`);
+        onRecent({ type: row.kind === "artist" ? "artist" : "album", id: row.id.replace(/^(ar|al)-/, ""), title: row.title, sub: subToBullets(row.subtitle), image: row.artwork });
+      }}
       className="flex w-full items-center gap-3 rounded-card bg-card p-3 transition-all hover:bg-elevated"
     >
       {body}
