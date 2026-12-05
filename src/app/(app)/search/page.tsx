@@ -35,19 +35,23 @@ interface CachedResults {
   at: number;
 }
 
-/* One dropdown row: either a text completion or a real entity (artist /
+/* One suggestion row: either a text completion or a real entity (artist /
    track / album…) straight from the lenzo suggest endpoint. */
 type SuggestRow =
   | { kind: "query"; key: string; text: string }
   | { kind: "entity"; key: string; type: string; text: string; sub: string | null; id: string | null; image: string | null };
 
-/** Play a suggested track through the existing player (it resolves itself). */
-function playSuggestTrack(row: Extract<SuggestRow, { kind: "entity" }>) {
+/** The playable Track behind a suggested track row (resolves itself). */
+function suggestTrack(row: Extract<SuggestRow, { kind: "entity" }>): Track {
   // Suggest subs are "Song | Zinoleesky"-shaped — the player wants the
   // bare artist name.
   const artist = row.sub?.includes("|") ? (row.sub.split("|").pop() ?? "").trim() : row.sub;
-  const track = spotifyCardTrack({ type: row.type, id: row.id ?? row.text, title: row.text, subtitle: artist, image: row.image });
-  usePlayerStore.getState().playTrack(track, [track]);
+  return spotifyCardTrack({ type: row.type, id: row.id ?? row.text, title: row.text, subtitle: artist, image: row.image });
+}
+
+/** Play a suggested track through the existing player (it resolves itself). */
+function playSuggestTrack(row: Extract<SuggestRow, { kind: "entity" }>) {
+  usePlayerStore.getState().playTrack(suggestTrack(row), [suggestTrack(row)]);
 }
 
 function readResultsCache(): CachedResults | null {
@@ -85,8 +89,15 @@ function SearchInner() {
   const [recent, setRecent] = useState<string[]>([]);
   const [focused, setFocused] = useState(false);
   const [cached, setCached] = useState<CachedResults | null>(null);
+  // The query the user committed with Enter. While typing (debounced differs
+  // from it) the page is LIVE: suggestions + songs on the page itself. The
+  // heavy full search only fires once the query is committed — typing never
+  // waits on it.
+  const [submittedFor, setSubmittedFor] = useState(urlQuery);
   const query = typed !== null ? typed : urlQuery || lastQuery;
   const debounced = useDebounced(query.trim(), 200);
+  const isLive = debounced.length >= 2 && debounced !== submittedFor;
+  const isCommitted = debounced.length >= 2 && debounced === submittedFor;
 
   useEffect(() => {
     try {
@@ -98,9 +109,11 @@ function SearchInner() {
     }
   }, []);
 
-  // Browser back/forward between ?q= entries re-syncs the box.
+  // Browser back/forward between ?q= entries re-syncs the box — but never
+  // while the user is typing: the debounced replace would land mid-keystroke
+  // and revert what they just typed.
   useEffect(() => {
-    if (urlQuery && urlQuery !== query) setTyped(urlQuery);
+    if (urlQuery && urlQuery !== query && !focused) setTyped(urlQuery);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlQuery]);
 
@@ -113,10 +126,10 @@ function SearchInner() {
     }
   }, [query]);
 
-  // Only while the dropdown can actually show — a committed search doesn't
-  // need suggestion traffic competing with the results on a slow pipe.
+  // Suggest drives the LIVE page (text completions + songs as you type) —
+  // no focus gate: whatever is typed is what the page shows.
   const suggest = useApi<{ suggestions: LenzoSuggestion[] }>(
-    focused && debounced.length >= 2 ? `/api/music/suggest?q=${encodeURIComponent(debounced)}` : null
+    isLive ? `/api/music/suggest?q=${encodeURIComponent(debounced)}` : null
   );
 
   // Debounced navigation keeps /search?q= shareable.
@@ -126,8 +139,10 @@ function SearchInner() {
     }
   }, [debounced, router]);
 
+  // The heavy catalogue search waits for Enter (isCommitted) — typing stays
+  // fast on the light suggest endpoint alone.
   const results = useApi<{ results: SearchResults }>(
-    debounced.length >= 2 ? `/api/music/search?q=${encodeURIComponent(debounced)}&limit=50` : null
+    isCommitted ? `/api/music/search?q=${encodeURIComponent(debounced)}&limit=50` : null
   );
 
   // Fresh results replace the cache; cache is used while refetching.
@@ -200,37 +215,41 @@ function SearchInner() {
     return [...pool].slice(0, 5);
   }, [query, recent]);
 
-  // Dropdown = recent matches first, then the server's suggestions (text
-  // completions and real entities — artists with images, tracks, albums).
-  // One row per idea: an entity with the same text as a query row wins
-  // (case-insensitive), so "Zinoleesky" the artist never appears twice.
-  // Never re-rendered while the last keystroke is still in flight: stale
-  // rows stay visible until fresh ones arrive.
-  const dropdownItems = useMemo(() => {
-    const rows: SuggestRow[] = [];
-    const seen = new Set<string>();
+  // The LIVE page, straight from the suggest endpoint: text completions on
+  // top, then the matching songs right under the last text row, then any
+  // artist/album/playlist rows. One row per idea — an entity with the same
+  // text as a query row wins, so "Zinoleesky" never appears twice.
+  const live = useMemo(() => {
+    const text: Extract<SuggestRow, { kind: "query" }>[] = [];
+    const tracks: Extract<SuggestRow, { kind: "entity" }>[] = [];
+    const entities: Extract<SuggestRow, { kind: "entity" }>[] = [];
+    const seenText = new Set<string>();
     const q = debounced.toLowerCase();
-    // Server entities first — they carry images and real destinations.
-    for (const s of suggest.data?.suggestions ?? []) {
-      const k = (s.text ?? "").toLowerCase();
-      if (!k || k === q) continue;
-      if (s.type !== "query") {
-        const key = `${s.type}:${s.id ?? s.text}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        seen.add(`text:${k}`);
-        rows.push({ kind: "entity", key, type: s.type, text: s.text, sub: s.sub ?? null, id: s.id ?? null, image: s.image ?? null });
-      }
-    }
     const pushQuery = (t: string) => {
       const k = t.toLowerCase();
-      if (!k || k === q || seen.has(`text:${k}`)) return;
-      seen.add(`text:${k}`);
-      rows.push({ kind: "query", key: `q:${t}`, text: t });
+      if (!k || k === q || seenText.has(k)) return;
+      seenText.add(k);
+      text.push({ kind: "query", key: `q:${t}`, text: t });
     };
+    // Local recent matches first (instant), then the server completions.
     for (const t of localSuggestions) pushQuery(t);
-    for (const s of suggest.data?.suggestions ?? []) if (s.type === "query") pushQuery(s.text);
-    return rows.slice(0, 9);
+    for (const s of suggest.data?.suggestions ?? []) {
+      if (!s.text) continue;
+      if (s.type === "query") {
+        pushQuery(s.text);
+      } else if (s.type === "track") {
+        const key = `track:${s.id ?? s.text}`;
+        if (seenText.has(key)) continue;
+        seenText.add(key);
+        tracks.push({ kind: "entity", key, type: s.type, text: s.text, sub: s.sub ?? null, id: s.id ?? null, image: s.image ?? null });
+      } else {
+        const key = `${s.type}:${s.id ?? s.text}`;
+        if (seenText.has(key)) continue;
+        seenText.add(key);
+        entities.push({ kind: "entity", key, type: s.type, text: s.text, sub: s.sub ?? null, id: s.id ?? null, image: s.image ?? null });
+      }
+    }
+    return { text: text.slice(0, 6), tracks: tracks.slice(0, 6), entities: entities.slice(0, 4) };
   }, [localSuggestions, suggest.data]);
 
   return (
@@ -242,6 +261,8 @@ function SearchInner() {
             e.preventDefault();
             setFocused(false);
             commit(query);
+            const q = query.trim();
+            if (q.length >= 2) setSubmittedFor(q); // Enter → full results
           }}
           role="search"
         >
@@ -278,22 +299,10 @@ function SearchInner() {
             )}
           </div>
         </form>
-
-        {/* Dropdown: recent matches + server suggestions while typing. */}
-        {focused && dropdownItems.length > 0 && (
-          <div className="absolute inset-x-4 z-30 mt-2 rounded-2xl border border-white/8 glass-strong p-2 shadow-2xl shadow-black/60 md:inset-x-0 md:mt-1 md:max-w-2xl">
-            <div className="flex flex-col">
-              {dropdownItems.map((row) => (
-                <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} />
-              ))}
-            </div>
-          </div>
-        )}
       </div>
 
-      {/* Empty states — only while the field is idle, never popping over the
-          keyboard while the user is trying to type. */}
-      {debounced.length < 2 && !searching && !focused && (
+      {/* Empty states — only while the field is idle. */}
+      {debounced.length < 2 && (
         <SearchLanding
           recent={recent}
           onPick={commit}
@@ -301,7 +310,56 @@ function SearchInner() {
         />
       )}
 
-      {/* Results — cached ones render instantly while a fresh fetch runs. */}
+      {/* LIVE view: text completions, then the songs right under them, then
+          artist/album rows — everything on the page, no dropdown. The heavy
+          full search only runs once the query is committed with Enter. */}
+      {isLive && (
+        <div className="flex flex-col animate-fade-in">
+          {live.text.length > 0 && (
+            <div className="flex flex-col">
+              {live.text.map((row) => (
+                <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} />
+              ))}
+            </div>
+          )}
+
+          {live.tracks.length > 0 ? (
+            <section className="mt-4">
+              <h2 className="mb-1 px-1 text-lg font-bold text-ink">Songs</h2>
+              <LiveTrackRows rows={live.tracks} />
+            </section>
+          ) : (
+            suggest.loading && (
+              <div className="mt-4 flex flex-col gap-3">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div key={i} className="flex items-center gap-3 px-2">
+                    <div className="size-12 shrink-0 animate-pulse rounded-lg bg-white/8" />
+                    <div className="flex flex-1 flex-col gap-2">
+                      <div className="h-3 w-2/5 animate-pulse rounded bg-white/8" />
+                      <div className="h-3 w-1/4 animate-pulse rounded bg-white/8" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          )}
+
+          {live.entities.length > 0 && (
+            <section className="mt-4">
+              <h2 className="mb-1 px-1 text-lg font-bold text-ink">
+                {live.entities[0].type === "artist" ? "Artists" : live.entities[0].type === "album" ? "Albums" : "More"}
+              </h2>
+              <div className="flex flex-col">
+                {live.entities.map((row) => (
+                  <SuggestRowItem key={row.key} row={row} query={query} onCommit={commit} />
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
+      {/* Committed view — cached ones render instantly while a fresh fetch runs. */}
       {searching && !view && (
         <div className="flex flex-col gap-3">
           {Array.from({ length: 6 }).map((_, i) => (
@@ -315,7 +373,7 @@ function SearchInner() {
           ))}
         </div>
       )}
-      {(view || results.error) && (
+      {isCommitted && (view || results.error) && (
         <>
           {results.error && <ErrorState message={`${results.error} — try another source.`} onRetry={results.reload} />}
 
@@ -328,7 +386,46 @@ function SearchInner() {
 
 /* ---------- pieces ---------- */
 
-/** One dropdown row: text completion, or a real entity (artist/track/album). */
+/** Songs section of the LIVE typing view — straight from the suggest
+    endpoint, playable through the existing player with next/prev context. */
+function LiveTrackRows({ rows }: { rows: Extract<SuggestRow, { kind: "entity" }>[] }) {
+  const playTrack = usePlayerStore((s) => s.playTrack);
+  const current = usePlayerStore((s) => s.current);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const queue = useMemo(() => rows.map(suggestTrack), [rows]);
+
+  return (
+    <div className="flex flex-col">
+      {rows.map((row, i) => {
+        const track = queue[i];
+        const isCurrent = current?.id === track.id;
+        return (
+          <button
+            key={row.key}
+            type="button"
+            onClick={() => (isCurrent ? usePlayerStore.getState().toggle() : playTrack(track, queue))}
+            onPointerEnter={() => prefetchTracks([track], 1)}
+            onTouchStart={() => prefetchTracks([track], 1)}
+            className="flex items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/4"
+          >
+            <Artwork src={row.image} seed={row.key} label={row.text} alt="" className="size-12 shrink-0 rounded-lg object-cover" loading="lazy" />
+            <span className="min-w-0 flex-1">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className={`min-w-0 truncate text-sm font-bold ${isCurrent ? "text-cyan" : "text-ink"}`}>{row.text}</span>
+              </span>
+              {row.sub && <span className="block truncate text-xs text-muted">{row.sub.replace(/^Song\s*\|\s*/i, "")}</span>}
+            </span>
+            <span className="grid size-9 shrink-0 place-items-center rounded-full bg-white/8 text-ink">
+              {isCurrent && isPlaying ? <EqualizerIcon /> : <Play className="size-4 fill-current" />}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** One suggestion row: text completion, or a real entity (artist/track/album). */
 function SuggestRowItem({ row, query, onCommit }: { row: SuggestRow; query: string; onCommit: (q: string) => void }) {
   const router = useRouter();
   const playTrack = usePlayerStore((s) => s.playTrack);

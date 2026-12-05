@@ -125,6 +125,59 @@ function disarmStallWatchdog(): void {
   }
 }
 
+/* ---- cold-start self-heal -------------------------------------------------
+   A freshly converted URL can be cold at its CDN edge: the element claims
+   play state, then sits in waiting forever while nothing plays. The user's
+   instinct is to tap play again — each tap re-requests the source and a
+   later tap forces a fresh resolve. Automate exactly that, so the FIRST
+   tap heals itself: re-request the same URL at 6s, force a fresh resolve
+   at 14s if still nothing. Disarmed by any real playback, an error (which
+   recovers on its own) or a user pause. */
+let coldStartTimer: ReturnType<typeof setTimeout> | null = null;
+let coldRequeued = false;
+let coldFreshResolved = false;
+
+function clearColdStart(): void {
+  if (coldStartTimer) {
+    clearTimeout(coldStartTimer);
+    coldStartTimer = null;
+  }
+}
+
+function coldStartCheck(track: Track, pass: 1 | 2): void {
+  coldStartTimer = null;
+  const s = usePlayerStore.getState();
+  if (s.current?.id !== track.id || s.isPlaying || s.seeking) return;
+  const el = audio;
+  if (!el || !el.src) return;
+  if (el.readyState >= 3 || (!el.paused && el.currentTime > 0)) return; // audio is flowing
+  if (pass === 1 && !coldRequeued) {
+    // Tap-2 behavior: re-request the same URL — edges that were cold are
+    // usually warm by now, and this costs nothing upstream.
+    coldRequeued = true;
+    kickStream(el, 0, true);
+    coldStartTimer = setTimeout(() => coldStartCheck(track, 2), 8000);
+    return;
+  }
+  if (pass === 2 && !coldFreshResolved) {
+    // Tap-3 behavior: throw the memoised URL away and resolve fresh —
+    // the converter hands out a different, working source.
+    coldFreshResolved = true;
+    void (async () => {
+      try {
+        forgetResolvedTrack(track.id);
+        const fresh = await resolveAudio(track, true);
+        const now = usePlayerStore.getState();
+        if (now.current?.id !== track.id || now.isPlaying) return;
+        if (!audio) return;
+        loadSource(audioSourceFor(fresh, track), true);
+      } catch {
+        /* the stall ladder keeps trying the existing source */
+      }
+    })();
+  }
+}
+
 function cancelKickFallback(): void {
   if (kickTimer) {
     clearTimeout(kickTimer);
@@ -686,6 +739,9 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
   streamKicks = 0;
   autoResumes = 0;
   userPauseAt = 0;
+  clearColdStart();
+  coldRequeued = false;
+  coldFreshResolved = false;
   // The user's pick has top priority on the converter wire — kill any
   // background prefetch so it can't queue ahead of this resolution.
   abortPrefetches();
@@ -750,6 +806,10 @@ async function startTrack(track: Track, queue: Track[], index: number, resumeAt 
     if (resolved.duration) usePlayerStore.setState({ duration: resolved.duration });
 
     loadSource(audioSourceFor(resolved, track), true);
+    // Cold-start guard: if the element never actually starts (claiming play
+    // while stuck in waiting), re-request and later re-resolve on its own —
+    // the first tap must not depend on the user tapping again.
+    coldStartTimer = setTimeout(() => coldStartCheck(track, 1), 6000);
     // Name this track in the device-cache index so the profile cache
     // manager can show "Title — Artist" instead of a raw id.
     rememberCachedTrackMeta(track);
@@ -938,6 +998,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     el.addEventListener("playing", () => {
       disarmStallWatchdog();
       cancelKickFallback();
+      clearColdStart();
       failureStreak = 0;
       const id = usePlayerStore.getState().current?.id;
       if (id) markPlayable(id);
@@ -966,6 +1027,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     });
     el.addEventListener("error", () => {
       const state = usePlayerStore.getState();
+      clearColdStart(); // the error path re-resolves on its own
       if (!state.current || !el.src || !el.currentSrc) {
         // Source intentionally dropped (startTrack swap) — not a failure.
         return;
@@ -1072,6 +1134,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // Mark USER intent BEFORE the element pauses — the element's pause
     // listener uses this to tell user pauses from system stall-pauses.
     userPauseAt = Date.now();
+    clearColdStart(); // a pause the user asked for must not be fought
     audio?.pause();
     set({ isPlaying: false, status: "paused" });
     saveSessionSnapshot(true);
