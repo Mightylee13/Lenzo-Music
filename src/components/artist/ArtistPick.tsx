@@ -14,6 +14,8 @@ export interface ArtistPickData {
   comment?: string;
   image?: string;
   kind?: string;
+  /** Raw Spotify entity type from lenzo ("ALBUM" | "TRACK" | …). */
+  type?: string;
   url?: string;
 }
 
@@ -29,13 +31,15 @@ const KIND_LABELS: Record<string, string> = {
  * The artist's pinned item on their Spotify profile — track, album or
  * playlist with their own comment ("Omo Ologo Out Now!").
  *
- * A lone TRACK gets Spotify's big banner card (their screenshot): banner
+ * A SONG gets Spotify's big banner card (their screenshot): banner
  * artwork with the avatar + message pill top-left and the item's thumb,
- * title and kind along the bottom. Releases (albums/singles/EPs) keep the
- * compact row: small "Artist pick" label, avatar + name, artwork with
- * title/kind and a play button. Play resolves through the album catalogue
- * when it is a release; a lone track plays through the existing player.
- * Hidden when the profile reports no pick.
+ * title and kind along the bottom. Songs arrive as either a lone track
+ * entity or a one-track "Single" release — both take the banner. True
+ * albums and EPs keep the compact row: small "Artist pick" label,
+ * avatar + name, artwork with title/kind and a play button. Play
+ * resolves through the album catalogue when it is a release; a lone
+ * track plays through the existing player. Hidden when the profile
+ * reports no pick.
  */
 export default function ArtistPick({
   pick,
@@ -59,6 +63,12 @@ export default function ArtistPick({
   const subtitle = [pick.subtitle || KIND_LABELS[pick.kind ?? ""], isNew ? "New Release" : null]
     .filter(Boolean)
     .join(" • ");
+  // Spotify models a SONG pick in two shapes: a lone track entity, or a
+  // one-track release typed "Single" (lenzo reports those as kind:"album",
+  // e.g. Zinoleesky's "Omo Ologo" → subtitle "Single • New Release"). Both
+  // get the big banner card. True albums and EPs keep the compact row.
+  const kindText = `${pick.kind ?? ""} ${pick.type ?? ""} ${pick.subtitle ?? ""}`.toLowerCase();
+  const isSongPick = /\btrack\b/.test(kindText) || /\bsingle\b/.test(kindText);
 
   const play = async () => {
     if (starting) return;
@@ -99,8 +109,8 @@ export default function ArtistPick({
     else router.push(`/albums/${encodeURIComponent(albumKey)}`);
   };
 
-  /* ---------- lone track: Spotify's big banner card ---------- */
-  if (pick.kind === "track") {
+  /* ---------- song (track or single): Spotify's big banner card ---------- */
+  if (isSongPick) {
     return (
       <section>
         <h2 className="mb-3 text-xl font-extrabold text-ink">Artist pick</h2>

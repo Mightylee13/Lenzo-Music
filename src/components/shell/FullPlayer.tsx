@@ -101,8 +101,14 @@ function Expanded({
         // Any link tap leaves this overlay — collapse it FIRST, or it
         // keeps covering the route that just navigated underneath (this
         // is why the artist page only appeared after going back).
+        // BUT it must not happen synchronously: unmounting the tapped
+        // <a> during the click dispatch kills Next's Link handler, so
+        // the browser does a FULL document navigation instead of a
+        // client-side one — the reload that stopped the music every
+        // time an artist was opened from here. Defer the collapse to
+        // after the click has fully propagated.
         if ((e.target as HTMLElement).closest("a")) {
-          usePlayerStore.getState().setExpanded(false);
+          setTimeout(() => usePlayerStore.getState().setExpanded(false), 0);
         }
       }}
     >

@@ -48,6 +48,14 @@ interface LenzoHomeFeed {
   note?: string;
   sections: LenzoHomeSection[];
 }
+/** Rows built from the artists the user picked (onboarding / Settings). */
+interface PersonalizedRow {
+  id: string;
+  title: string;
+  kind: "tracks" | "artists";
+  tracks?: Track[];
+  artists?: Artist[];
+}
 
 export default function HomePage() {
   const user = useSession((s) => s.user);
@@ -57,6 +65,13 @@ export default function HomePage() {
   // — the primary shelves, exactly in Spotify's order. The admin shelves
   // below stay as fallback content when it is unavailable.
   const feed = useApi<LenzoHomeFeed>("/api/music/spotify-home");
+  // The picked artists drive real rows: Made for you, Recommended for
+  // today, More of what you like and Fans also like — built server-side
+  // from each artist's live catalogue.
+  const pickedIds = user && followedArtists.length > 0 ? followedArtists.slice(0, 12).map((a) => a.id).join(",") : "";
+  const personalized = useApi<{ rows: PersonalizedRow[] }>(
+    pickedIds ? `/api/music/personalized?artists=${encodeURIComponent(pickedIds)}` : null
+  );
   const hello = useMemo(greeting, []);
 
   return (
@@ -95,6 +110,44 @@ export default function HomePage() {
             </Tile>
           ))}
         </Section>
+      )}
+
+      {/* Personalized rows from those picks — each loads on its own and
+          only renders when it has real content. */}
+      {personalized.data?.rows.map((row) =>
+        row.kind === "tracks" && row.tracks?.length ? (
+          <Section key={row.id} title={row.title}>
+            {row.tracks.map((track) => (
+              <Tile key={track.id}>
+                <MediaCard
+                  artwork={track.artwork}
+                  seed={track.id}
+                  label={track.title}
+                  title={track.title}
+                  subtitle={track.artist}
+                  onPlay={() => usePlayerStore.getState().playTrack(track, row.tracks ?? [])}
+                />
+              </Tile>
+            ))}
+          </Section>
+        ) : row.kind === "artists" && row.artists?.length ? (
+          <Section key={row.id} title={row.title}>
+            {row.artists.map((ar) => (
+              <Tile key={ar.id}>
+                <MediaCard
+                  artwork={ar.image}
+                  seed={ar.id}
+                  label={ar.name}
+                  title={ar.name}
+                  subtitle="Artist"
+                  badge="Artist"
+                  round
+                  href={`/artists/${ar.id}`}
+                />
+              </Tile>
+            ))}
+          </Section>
+        ) : null
       )}
 
       {/* Spotify home feed — the main shelves. When it is up, it IS the
