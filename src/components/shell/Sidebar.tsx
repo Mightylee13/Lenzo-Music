@@ -76,11 +76,16 @@ export default function Sidebar({ collapsed }: SidebarProps) {
       <Link
         href={href}
         title={label}
-        onClick={() => {
+        onClick={(e) => {
           if (href !== "/search" || pathname.startsWith("/search")) return;
           try {
             const last = sessionStorage.getItem("lenzo.search.last");
-            if (last) router.push(`/search?q=${encodeURIComponent(last)}`);
+            if (last) {
+              // The Link's own /search navigation races this push — without
+              // preventDefault the user lands on a bare search first.
+              e.preventDefault();
+              router.push(`/search?q=${encodeURIComponent(last)}`);
+            }
           } catch { /* private mode */ }
         }}
         className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition-all duration-150 ${

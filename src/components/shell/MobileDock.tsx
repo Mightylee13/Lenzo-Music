@@ -38,19 +38,24 @@ export function BottomNav() {
             // Re-entering Search returns to where the user left it: the
             // album/artist they opened from search (30-min shelf life),
             // else the last query with its results, before first paint.
-            onClick={() => {
+            onClick={(e) => {
               if (tab.href !== "/search" || pathname.startsWith("/search")) return;
               try {
                 const tabRaw = sessionStorage.getItem("lenzo.search.tab");
                 if (tabRaw) {
                   const entry = JSON.parse(tabRaw) as { p?: string; at?: number };
                   if (entry?.p && typeof entry.at === "number" && Date.now() - entry.at <= 30 * 60_000) {
+                    // Without preventDefault the Link's own /search
+                    // navigation races this push — the sidebar variant of
+                    // this handler lost that race; the dock must not.
+                    e.preventDefault();
                     router.push(entry.p);
                     return;
                   }
                 }
                 const last = sessionStorage.getItem("lenzo.search.last");
                 if (last) {
+                  e.preventDefault();
                   router.push(`/search?q=${encodeURIComponent(last)}`);
                 }
               } catch { /* private mode */ }

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { slug } from "@/lib/api/normalizers";
+import { lenzoHome } from "@/lib/api/lenzoApi";
 import type { Artist, Track } from "@/types";
 
 /**
@@ -102,6 +103,63 @@ function rotate<T>(arr: T[], by: number): T[] {
   return [...arr.slice(n), ...arr.slice(0, n)];
 }
 
+/* ---------- global trending (Spotify's own home feed) ---------- */
+
+let trendingMemo: { at: number; tracks: Track[] } | null = null;
+
+/**
+ * Spotify's trending songs (the home feed's track section). Weaving these
+ * into the picked-artists rows keeps Made for you / Recommended from
+ * reading as "the two artists I follow on repeat" — global discovery
+ * interleaves with the picks the way Spotify's own feed does.
+ */
+async function fetchTrendingTracks(): Promise<Track[]> {
+  if (trendingMemo && Date.now() - trendingMemo.at < MEMO_TTL) return trendingMemo.tracks;
+  try {
+    const feed = await lenzoHome();
+    const section =
+      feed?.sections.find((s) => /trending/i.test(s.title)) ??
+      feed?.sections.find((s) => s.items.some((i) => i.type === "track"));
+    const tracks: Track[] = (section?.items ?? [])
+      .filter((i) => i.type === "track" && i.title)
+      .map((i) => ({
+        id: `tr_sp_${i.id}`,
+        title: i.title,
+        artist: i.subtitle ?? "",
+        artwork: i.image ?? "",
+        url: i.url || (i.id ? `https://open.spotify.com/track/${i.id}` : ""),
+        source: "spotify",
+        duration: 0,
+      } as Track));
+    if (tracks.length) trendingMemo = { at: Date.now(), tracks };
+    return tracks;
+  } catch {
+    return trendingMemo?.tracks ?? [];
+  }
+}
+
+/** Every third slot goes to a trending song the picks didn't already cover. */
+function weaveGlobal(picked: Track[], trending: Track[], cap: number): Track[] {
+  if (!trending.length) return picked.slice(0, cap);
+  const out: Track[] = [];
+  const inRow = new Set<string>();
+  const add = (t: Track) => {
+    if (t?.id && t.title && !inRow.has(t.id) && out.length < cap) {
+      inRow.add(t.id);
+      out.push(t);
+      return true;
+    }
+    return false;
+  };
+  let gi = 0;
+  for (const t of picked) {
+    add(t);
+    if (out.length % 3 === 0 && gi < trending.length) add(trending[gi++]);
+  }
+  while (out.length < cap && gi < trending.length) add(trending[gi++]);
+  return out;
+}
+
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const raw = (url.searchParams.get("artists") ?? "").slice(0, 1200);
@@ -134,7 +192,10 @@ export async function GET(request: Request) {
       }
     }
   };
+  // Trending rides alongside the artist fan-out, never behind it.
+  const trendingPromise = fetchTrendingTracks();
   await Promise.all([worker(), worker(), worker(), worker()]);
+  const trending = await trendingPromise;
 
   const valid = payloads.filter((p): p is ArtistPayload => Boolean(p?.artist));
   const day = Math.floor(Date.now() / 86_400_000);
@@ -202,10 +263,10 @@ export async function GET(request: Request) {
   const value = {
     rows: (
       [
-        { id: "made-for-you", title: "Made for you", kind: "tracks", tracks: madeForYou.slice(0, 20) },
-        { id: "recommended-today", title: "Recommended for today", kind: "tracks", tracks: recommendedRow },
+        { id: "made-for-you", title: "Made for you", kind: "tracks", tracks: weaveGlobal(madeForYou, trending, 20) },
+        { id: "recommended-today", title: "Recommended for today", kind: "tracks", tracks: weaveGlobal(recommendedRow, trending, 20) },
         { id: "recent-releases", title: "Recent releases", kind: "albums", albums: releases.slice(0, 14) },
-        { id: "more-of-what-you-like", title: "More of what you like", kind: "tracks", tracks: deeperRow },
+        { id: "more-of-what-you-like", title: "More of what you like", kind: "tracks", tracks: weaveGlobal(deeperRow, trending, 20) },
         { id: "fans-also-like", title: "Fans also like", kind: "artists", artists: fansAlsoLike.slice(0, 14) },
       ] as PersonalizedRow[]
     ).filter((r) =>

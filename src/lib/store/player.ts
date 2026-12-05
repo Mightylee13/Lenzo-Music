@@ -779,13 +779,16 @@ const prefetchControllers = new Map<AbortController, string>();
 function abortPrefetches(): void {
   for (const [controller, trackId] of prefetchControllers) {
     controller.abort();
-    // Drop the aborted wire from inflight IMMEDIATELY, so a click landing
+    // Drop the aborted wires from inflight IMMEDIATELY, so a click landing
     // right now never reuses a promise that is about to reject with
-    // AbortError (it would look like an unplayable track).
-    const pending = inflight.get(trackId);
-    if (pending) {
-      void pending.catch(() => undefined); // its rejection is expected now
-      inflight.delete(trackId);
+    // AbortError (it would look like an unplayable track — the tap-skips
+    // bug). inflight is keyed per quality; prefetchControllers is not.
+    for (const key of [trackId, ...AUDIO_QUALITIES.map((q) => `${trackId}:q${q}`)]) {
+      const pending = inflight.get(key);
+      if (pending) {
+        void pending.catch(() => undefined); // its rejection is expected now
+        inflight.delete(key);
+      }
     }
   }
   prefetchControllers.clear();
@@ -1223,6 +1226,14 @@ async function startTrack(
     })();
   } catch (err) {
     if (token !== resolveToken) return;
+    // An aborted resolve is NOT an unplayable song — it is a cancelled
+    // background wire (navigation, a newer tap). Marking it unplayable
+    // here once sent the ladder skipping through three queue entries.
+    // Leave the tapped song claimable: a retap resolves fresh.
+    if (err instanceof Error && err.name === "AbortError") {
+      usePlayerStore.setState({ status: "paused", isPlaying: false, error: null });
+      return;
+    }
 
     // Offline: the resolver is unreachable, but songs already played are
     // still stored on the device — play directly from the audio cache.
