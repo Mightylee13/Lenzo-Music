@@ -29,8 +29,8 @@ export interface Track {
   explicit?: boolean;
   /** Upstream release date (ISO) when the provider reports it — powers "New". */
   releaseDate?: string;
-  /** Spotify release shape of the track's album ("album" | "single" | "ep"). */
-  albumType?: "album" | "single" | "ep";
+  /** Spotify release shape of the track's album ("album" | "single" | "ep" | "compilation"). */
+  albumType?: "album" | "single" | "ep" | "compilation";
 }
 
 export interface Artist {

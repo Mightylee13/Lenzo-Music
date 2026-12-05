@@ -193,7 +193,7 @@ export interface EngineTrack {
   thumb: string | null;
   url: string;
   /** Spotify release shape of the track's album when the payload carries it. */
-  albumType: "album" | "single" | "ep" | null;
+  albumType: "album" | "single" | "ep" | "compilation" | null;
   /** Release year when the payload carries it. */
   year: number | null;
 }
@@ -490,7 +490,10 @@ export async function engineAlbumTracks(albumId: string, maxTracks = 150): Promi
       explicit: n.isExplicit === true || (Array.isArray(labels) && labels.includes("EXPLICIT")),
       thumb: cover,
       url: `https://open.spotify.com/track/${id}`,
-      albumType: null,
+      // The embed entity's own release type (album/single/ep/compilation)
+      // rides on every track — the album detail route needs it to label
+      // EPs correctly when it builds the album from this raw-id path.
+      albumType: (typeof entity.type === "string" && ALBUM_TYPE_OF[entity.type]) || null,
       year: yearMatch ? Number(yearMatch[1]) : null,
     });
     if (tracks.length >= maxTracks) break;
@@ -666,11 +669,47 @@ async function engineYtViaInstanceProxy(videoId: string): Promise<YtAudio | null
 }
 
 /**
+ * Video ids whose googlevideo fetch RECENTLY failed on this host (the
+ * stream route marks them after both the memo url and a forced re-mint
+ * failed). Without this memory every layer keeps re-serving the same dead
+ * id: the picker's prove step hits the 25-min streamCache memo, the rescue
+ * re-resolve bounces to the memoized pick, and the client recovery resolve
+ * advances to a "new" pick that dies identically — minutes of thrash while
+ * the egress IP is bot-blocked. Marked ids are skipped for a few minutes
+ * (the block is intermittent: the same id has served 200 seconds after a
+ * 502), then become eligible again.
+ */
+const deadYtIds = new Map<string, number>();
+const DEAD_YT_TTL = 3 * 60 * 1000;
+
+/** Called by the stream route when a video's audio fetch just failed. */
+export function markYtStreamDead(videoId: string): void {
+  if (!/^[A-Za-z0-9_-]{8,16}$/.test(videoId)) return;
+  if (deadYtIds.size > 300) deadYtIds.clear();
+  deadYtIds.set(videoId, Date.now());
+}
+
+function ytRecentlyDead(videoId: string): boolean {
+  const ts = deadYtIds.get(videoId);
+  if (!ts) return false;
+  if (Date.now() - ts > DEAD_YT_TTL) {
+    deadYtIds.delete(videoId);
+    return false;
+  }
+  return true;
+}
+
+/**
  * Resolve a videoId into a DIRECT googlevideo audio URL.
  * Same-instance only — see the IP rule at the top of this file.
  */
 export async function engineYtAudio(videoId: string, force = false): Promise<{ url: string; mimeType: string | null; contentLength: number | null; lengthSeconds: number | null } | null> {
   if (!/^[A-Za-z0-9_-]{8,16}$/.test(videoId)) return null;
+  // A recently-dead id answers null immediately (memo hit included) so the
+  // pick loop advances to its next candidate instead of re-committing the
+  // corpse. A forced call (fresh signed params for a KNOWN id) may still
+  // try — an expiry is not the same failure as a blocked fetch.
+  if (!force && ytRecentlyDead(videoId)) return null;
   const s = state();
   const hit = s.streamCache.get(videoId);
   if (hit && !force && Date.now() - hit.ts < STREAM_TTL) {
@@ -936,7 +975,12 @@ export async function engineResolve(want: { title: string; artist: string; durat
   const s = state();
   const key = `r:${slug(title)}::${slug(artist.split(",")[0])}`;
   const hit = force ? undefined : s.resolveCache.get(key);
-  if (hit && Date.now() - hit.ts < (hit.ok ? RESOLVE_TTL_OK : RESOLVE_TTL_FAIL)) return hit.value ? { ...hit.value } : null;
+  if (hit?.value && ytRecentlyDead(hit.value.videoId)) {
+    // The memoized pick just died at the stream layer — drop it and re-pick.
+    s.resolveCache.delete(key);
+  } else if (hit && Date.now() - hit.ts < (hit.ok ? RESOLVE_TTL_OK : RESOLVE_TTL_FAIL)) {
+    return hit.value ? { ...hit.value } : null;
+  }
 
   const pick = async (): Promise<{ kind: "ok"; pick: EngineYtPick } | { kind: "unprovable" } | null> => {
     // 1. Canonical title/artist from the catalogue — but ONLY when the

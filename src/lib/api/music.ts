@@ -54,10 +54,20 @@ function cached<T>(
   key: string,
   ttlMs: number,
   producer: () => Promise<T>,
-  opts: { skipIf?: (v: T) => boolean } = {},
+  opts: { skipIf?: (v: T) => boolean; accept?: (v: T) => boolean } = {},
 ): Promise<T> {
   const hit = store.get(key);
-  if (hit && hit.expires > Date.now()) return Promise.resolve(hit.value as T);
+  if (hit && hit.expires > Date.now()) {
+    // accept: a caller that knows a produced value is DEAD (e.g. the exact
+    // audio url that just failed on the device) must never be served it —
+    // from memory OR from L2. A cache hit that fails accept is dropped and
+    // the value re-produced fresh.
+    if (opts.accept && !opts.accept(hit.value as T)) {
+      store.delete(key);
+    } else {
+      return Promise.resolve(hit.value as T);
+    }
+  }
   // Share one upstream request between concurrent identical calls
   // (e.g. a fan-out section and a user search for the same query).
   const existing = inflight.get(key);
@@ -81,6 +91,14 @@ function cached<T>(
   const promise = Promise.resolve()
     .then(() => produce() as Promise<T>)
     .then(async (value) => {
+      if (opts.accept && !opts.accept(value)) {
+        // L2 served a value the caller knows is dead (its Data Cache
+        // outlives the memory map). Bypass L2 entirely and re-run the
+        // real producer once — its hedge has the failedUrl rejection
+        // active, so it cannot hand back the same corpse.
+        inflight.delete(key);
+        return producer();
+      }
       if (opts.skipIf?.(value)) {
         inflight.delete(key);
         return producer();
@@ -914,6 +932,13 @@ async function hedgedResolve(
         const result = await withTimeout(attempt.run(), ATTEMPT_TIMEOUT_MS, `${attempt.label} timed out`);
         if (!result?.audioUrl || !identityMatches(track, result)) throw new AttemptRejected("identity/empty");
         if (!durationMatches(track, result)) throw new AttemptRejected("duration mismatch");
+        // A source that reports NO duration escapes durationMatches — and
+        // converters do return duration-less answers for wrong videos (a
+        // 12s short matched a 3-minute song this way). When the catalogue
+        // knows the real length, probe the stream's total size: even at
+        // the lowest real bitrate (64 kbps = 8000 B/s) a full-length file
+        // out-sizes any clip, so the byte count cannot lie.
+        if (track.duration && !result.duration) await assertStreamLongEnough(result.audioUrl, track.duration);
         // Recovery passes the url that just failed on the device. Handing
         // the SAME url back (the engine memoises its pick, so a forced
         // re-resolve can return the identical dead stream) would send the
@@ -1164,7 +1189,10 @@ export async function resolveTrack(track: Track, force = false, quality = "256",
   const spotifyRow = /^tr_sp_/.test(track.id) || track.source === "spotify" || (track.url ? isAllowedProviderUrl(track.url) && providerFor(track.url) === "spotify-v2" : false);
   const ttl = spotifyRow ? TUNNEL_RESOLVE_TTL : RESOLVE_TTL;
 
-  return cached<ResolvedAudio>(key, ttl, async () => {
+  return cached<ResolvedAudio>(
+    key,
+    ttl,
+    async () => {
     // A SoundCloud set (EP/album upload) is a release, not a song: there is
     // no single audio file to stream, and title-matching it against Spotify
     // would play a completely different song. Refuse honestly instead.
@@ -1253,7 +1281,13 @@ export async function resolveTrack(track: Track, force = false, quality = "256",
         "resolve",
       );
     });
-  });
+    },
+    // A recovery resolve names the url that just died on the device. A
+    // plain cache hit would hand that SAME url back (the hedge only runs
+    // on fresh produces) and the recovery ladder would loop on the corpse
+    // until the flaky upstream happened to answer.
+    failedUrl ? { accept: (v: ResolvedAudio) => v?.audioUrl !== failedUrl } : undefined,
+  );
 }
 
 /**
@@ -1296,6 +1330,36 @@ function durationMatches(track: Track, resolved: ResolvedAudio): boolean {
   const got = resolved.duration;
   if (!want || !got || got <= 0) return true;
   return Math.abs(got - want) / want <= 0.25;
+}
+
+/**
+ * Size-probe a stream whose duration is unknown: a 206's content-range
+ * total (or a 200's content-length) bounds the playtime from above — even
+ * at the lowest real bitrate (64 kbps = 8000 B/s) a full-length file
+ * out-sizes any clip, so a small total proves a wrong/preview video.
+ * Inconclusive probes (no length headers, network hiccup) never reject.
+ */
+async function assertStreamLongEnough(audioUrl: string, wantSec: number): Promise<void> {
+  try {
+    const res = await fetch(audioUrl, {
+      headers: { Range: "bytes=0-2047" },
+      signal: AbortSignal.timeout(6000),
+    });
+    const rangeTotal = /^bytes \d+-\d+\/(\d+)$/.exec(res.headers.get("content-range") || "")?.[1];
+    const total = rangeTotal ?? (res.status === 200 ? res.headers.get("content-length") : null);
+    const bytes = Number(total);
+    try {
+      await res.body?.cancel(); // headers are all we need — stop the download
+    } catch { /* body already consumed */ }
+    if (!Number.isFinite(bytes) || bytes <= 0) return; // inconclusive — accept
+    const estMaxSec = bytes / 8000;
+    if (estMaxSec < wantSec * 0.7) {
+      throw new AttemptRejected(`stream is a clip (~${Math.round(estMaxSec)}s max, song is ${wantSec}s)`);
+    }
+  } catch (err) {
+    if (err instanceof AttemptRejected) throw err;
+    // probe itself failed — inconclusive, don't punish the attempt
+  }
 }
 
 /**

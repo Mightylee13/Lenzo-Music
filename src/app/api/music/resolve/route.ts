@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { clearMusicCache, resolveTrack } from "@/lib/api/music";
+import { resolveTrack } from "@/lib/api/music";
 import type { Track } from "@/types";
 
 // Converters legitimately take 5–30s to prepare a full track; Vercel's
@@ -27,11 +27,14 @@ export async function POST(request: Request) {
   const quality = body.quality === "320" || body.quality === "96" || body.quality === "64" ? body.quality : "256";
 
   try {
-    if (body.force) clearMusicCache();
+    // force invalidates THIS track's cached answer (inside resolveTrack) —
+    // deliberately not a whole-cache clear: one stale song must not wipe
+    // every other track's finished conversion while the converter queue is
+    // already behind (that starved whole albums during an upstream blip).
     // failedUrl: the client reports the exact source that just died on it.
     // A forced re-resolve must hand back a DIFFERENT working source, never
     // the same dead url again.
-    const audio = await resolveTrack(body.track, body.force, quality, typeof body.failedUrl === "string" ? body.failedUrl : undefined);
+    const audio = await resolveTrack(body.track, Boolean(body.force), quality, typeof body.failedUrl === "string" ? body.failedUrl : undefined);
     return NextResponse.json({ audio });
   } catch (err) {
     return NextResponse.json(

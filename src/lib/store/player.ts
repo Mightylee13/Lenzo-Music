@@ -595,6 +595,11 @@ function stableStreamSearch(track: Track): string {
   if (track.url) params.set("u", track.url);
   if (track.title) params.set("t", track.title);
   if (track.artist) params.set("a", track.artist);
+  // The catalogue duration rides along: the stream route's server-side
+  // rescue rebuilds the track from these params, and without a duration
+  // its clip gates (duration band + byte-size probe) are vacuous — a
+  // 20s preview replaced a 134s song exactly this way.
+  if (track.duration) params.set("d", String(Math.round(track.duration)));
   // The service worker keys the device cache per quality — keep every
   // generated URL tagged with the CURRENT preference so replays hit.
   params.set("q", getAudioQuality());
@@ -893,6 +898,7 @@ function audioSourceFor(resolved: ResolvedAudio, track: Track): string {
     if (track.url) tagged.searchParams.set("u", track.url);
     if (track.title) tagged.searchParams.set("t", track.title);
     if (track.artist) tagged.searchParams.set("a", track.artist);
+    if (track.duration) tagged.searchParams.set("d", String(Math.round(track.duration)));
     return tagged.pathname + tagged.search;
   }
   return `/api/music/stream?${stableStreamSearch(track)}&url=${encodeURIComponent(url)}`;
@@ -1072,7 +1078,7 @@ async function startTrack(
   queue: Track[],
   index: number,
   resumeAt = 0,
-  opts: { forceFreshResolve?: boolean; fromUser?: boolean } = {},
+  opts: { forceFreshResolve?: boolean; fromUser?: boolean; isRetry?: boolean } = {},
 ) {
   const token = ++resolveToken;
   const store = usePlayerStore.getState();
@@ -1167,7 +1173,10 @@ async function startTrack(
       // memoised dead source back to itself.
       resolved = await resolveAudio(track, wasUnplayable || opts.forceFreshResolve, {
         failedUrl: opts.forceFreshResolve ? usePlayerStore.getState().resolved?.audioUrl : undefined,
-        timeoutMs: wasUnplayable ? 6000 : undefined,
+        // A user tap gets a leash: if the converter queue is stalled, the
+        // retry below re-asks (the server keeps cooking and caches the
+        // result) instead of leaving the listener on an unbounded spinner.
+        timeoutMs: wasUnplayable ? 6000 : opts.fromUser ? 14000 : undefined,
       });
     }
     if (token !== resolveToken) return; // user skipped ahead while resolving
@@ -1230,7 +1239,10 @@ async function startTrack(
     // background wire (navigation, a newer tap). Marking it unplayable
     // here once sent the ladder skipping through three queue entries.
     // Leave the tapped song claimable: a retap resolves fresh.
-    if (err instanceof Error && err.name === "AbortError") {
+    // A user tap's OWN leash expiring is different: fall through to the
+    // retry below instead of parking the song in paused.
+    const aborted = err instanceof Error && err.name === "AbortError";
+    if (aborted && (!opts.fromUser || opts.isRetry)) {
       usePlayerStore.setState({ status: "paused", isPlaying: false, error: null });
       return;
     }
@@ -1281,15 +1293,18 @@ async function startTrack(
     // A USER-TAPPED song is never swapped for a different one by the
     // failure ladder: on a cold cache the page's own background prefetches
     // queue ahead of the tap on the converter, the tap's resolve can hit
-    // the upstream deadline, and auto-skipping then played a neighbouring
-    // track the listener never asked for. One forced re-resolve (skips any
-    // cached dead answer); if that also fails, surface the error and leave
-    // the next move to the listener. Auto-advance keeps its skip ladder.
-    if (opts.fromUser && !opts.forceFreshResolve) {
+    // its leash, and auto-skipping then played a neighbouring track the
+    // listener never asked for. Re-ask ONCE without force — the server
+    // keeps cooking the original request and shares its result (a forced
+    // retry would also wipe cached conversions for the whole album). If
+    // the retry fails too, surface the error and leave the next move to
+    // the listener. Auto-advance keeps its skip ladder.
+    if (opts.fromUser && !opts.isRetry) {
       usePlayerStore.setState({ status: "resolving", error: null });
       void startTrack(track, usePlayerStore.getState().queue, usePlayerStore.getState().index, 0, {
         fromUser: true,
-        forceFreshResolve: true,
+        isRetry: true,
+        forceFreshResolve: opts.forceFreshResolve,
       });
       return;
     }

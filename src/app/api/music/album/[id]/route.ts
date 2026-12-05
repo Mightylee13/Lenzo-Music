@@ -40,6 +40,40 @@ export async function GET(_request: Request, ctx: RouteContext<"/api/music/album
   let nativeAlbumIds = new Map<string, string>();
   const errors: string[] = [];
 
+  // Raw Spotify album ids (the suggest endpoint's entity rows carry these,
+  // e.g. /albums/5KRoyDBAT9stJPcQiWesRW) never exist in the al_<slug>
+  // catalogue — searching FOR the id as text finds nothing and 404s. Pull
+  // the real release straight from the embed page instead.
+  if (/^[0-9A-Za-z]{22}$/.test(id)) {
+    try {
+      const full = await engineAlbumTracks(id);
+      if (full?.length) {
+        const tracks = full.map(engineTrackToTrack);
+        const name = tracks[0].album || id;
+        const mainArtist = (tracks[0].artist || "Unknown artist").split(",")[0].trim();
+        return NextResponse.json({
+          album: {
+            id: `al_${slug(`${name}-${mainArtist}`)}`,
+            title: name,
+            artist: mainArtist,
+            artistId: `ar_${slug(mainArtist)}`,
+            artwork: tracks[0].artwork || "",
+            year: tracks[0].releaseDate ? Number(tracks[0].releaseDate.slice(0, 4)) : undefined,
+            releaseDate: tracks[0].releaseDate,
+            type: tracks[0].albumType || "album",
+            trackCount: tracks.length,
+            duration: tracks.reduce((acc, t) => acc + (t.duration || 0), 0),
+            source: "spotify",
+            tracks,
+          },
+        });
+      }
+      errors.push("embed: no tracklist for this spotify id");
+    } catch (err) {
+      errors.push(`embed: ${err instanceof Error ? err.message : "unknown"}`);
+    }
+  }
+
   // Engine first — real catalogue grouping at web-player latency.
   try {
     const found = await engineSearchRaw(query, 30);

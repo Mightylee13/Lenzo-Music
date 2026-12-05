@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { Pause, Play, SkipForward } from "lucide-react";
 import Artwork from "@/components/ui/Artwork";
 import { usePlayerStore } from "@/lib/store/player";
@@ -23,7 +23,6 @@ const TABS = [
 
 export function BottomNav() {
   const pathname = usePathname();
-  const router = useRouter();
   return (
     <nav
       className="fixed inset-x-0 bottom-0 z-50 grid grid-cols-5 border-t border-white/6 glass-strong pb-[env(safe-area-inset-bottom)] md:hidden"
@@ -36,27 +35,23 @@ export function BottomNav() {
             key={tab.href}
             href={tab.href}
             // Re-entering Search returns to where the user left it: the
-            // album/artist they opened from search (30-min shelf life),
-            // else the last query with its results, before first paint.
-            onClick={(e) => {
-              if (tab.href !== "/search" || pathname.startsWith("/search")) return;
+            // album/artist they opened from search (30-min shelf life).
+            // The click only records the intent and lets the Link go to
+            // /search — the search page paints its cached results, then
+            // pushes the saved page on top. (Calling router.push from here
+            // raced the Link's own navigation, and the Link won.) Landing
+            // through /search also keeps the BACK stack sane: back from the
+            // restored album returns to the search results, not the page
+            // the dock was tapped on.
+            onClick={() => {
+              if (tab.href !== "/search") return;
               try {
+                if (window.location.pathname.startsWith("/search")) return;
                 const tabRaw = sessionStorage.getItem("lenzo.search.tab");
-                if (tabRaw) {
-                  const entry = JSON.parse(tabRaw) as { p?: string; at?: number };
-                  if (entry?.p && typeof entry.at === "number" && Date.now() - entry.at <= 30 * 60_000) {
-                    // Without preventDefault the Link's own /search
-                    // navigation races this push — the sidebar variant of
-                    // this handler lost that race; the dock must not.
-                    e.preventDefault();
-                    router.push(entry.p);
-                    return;
-                  }
-                }
-                const last = sessionStorage.getItem("lenzo.search.last");
-                if (last) {
-                  e.preventDefault();
-                  router.push(`/search?q=${encodeURIComponent(last)}`);
+                if (!tabRaw) return;
+                const entry = JSON.parse(tabRaw) as { p?: string; at?: number };
+                if (entry?.p && typeof entry.at === "number" && Date.now() - entry.at <= 30 * 60_000) {
+                  sessionStorage.setItem("lenzo.search.tab.nav", JSON.stringify({ p: entry.p, at: Date.now() }));
                 }
               } catch { /* private mode */ }
             }}

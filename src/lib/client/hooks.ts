@@ -75,8 +75,11 @@ export function useApi<T>(url: string | null): FetchState<T> & { reload: () => v
 }
 
 const USE_API_CACHE_PREFIX = "useapi:";
-/** How long a cached response may paint before the network answer. */
-const USE_API_CACHE_TTL_MS = 180_000;
+/** How long a cached response may paint before the network answer. The
+    fetch below ALWAYS refreshes it (stale-while-revalidate), so this only
+    bounds brief staleness — 3 minutes made every dock-restore/back-to-page
+    reload spin on a cold API for pages visited minutes ago. */
+const USE_API_CACHE_TTL_MS = 30 * 60_000;
 /** Bounded disk budget: trim the least-recently-used entries beyond this. */
 const USE_API_CACHE_MAX_ENTRIES = 70;
 

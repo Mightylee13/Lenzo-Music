@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { resolveTrack } from "@/lib/api/music";
 import { isSoundCloudSet } from "@/lib/api/normalizers";
-import { engineYtAudio } from "@/lib/server/spotifyEngine";
+import { engineYtAudio, markYtStreamDead } from "@/lib/server/spotifyEngine";
 import type { Track } from "@/types";
 
 // The stream proxies a full song through this function for as long as the
@@ -91,6 +91,7 @@ async function reResolve(
   title: string | null,
   artist: string | null,
   failedYt: string | null = null,
+  durationSec: number | null = null,
 ): Promise<Response | null> {
   const fail = (reason: string): Response | null => {
     console.error(`[stream] rescue bailed: ${reason}`);
@@ -106,7 +107,11 @@ async function reResolve(
       url: providerUrl,
       source: /spotify\.com/.test(providerUrl) ? "spotify" : "youtube",
       artwork: "",
-      duration: 0,
+      // The real catalogue duration (client-tagged `d`) keeps the resolve
+      // gates armed: with duration 0 a 20s preview passes every check and
+      // replaces the full song (measured on Sisi Eko during a lenzo 502
+      // window — the rescue's engine pick was a clip).
+      duration: durationSec && durationSec > 0 ? durationSec : 0,
     };
     const audio = await resolveTrack(track, true);
     if (!audio?.audioUrl) return fail("resolve-empty");
@@ -130,20 +135,21 @@ async function reResolve(
         if (providerUrl) rebuilt.searchParams.set("u", providerUrl);
         if (title) rebuilt.searchParams.set("t", title);
         if (artist) rebuilt.searchParams.set("a", artist);
+        if (durationSec) rebuilt.searchParams.set("d", String(Math.round(durationSec)));
         return NextResponse.redirect(rebuilt, 307);
       }
       const innerUrl = inner.searchParams.get("url");
       if (!innerUrl) return fail("no-inner-url");
       const target = new URL(innerUrl);
       if (target.protocol !== "https:" || !hostAllowed(target.hostname)) return fail(`bad-target:${target.protocol}://${target.hostname}`);
-      return NextResponse.redirect(new URL(rebuildStreamUrl(innerUrl, trackId, providerUrl, title, artist), request.url), 307);
+      return NextResponse.redirect(new URL(rebuildStreamUrl(innerUrl, trackId, providerUrl, title, artist, durationSec), request.url), 307);
     }
     // A direct (non-proxied) audio url — redirect to it through the proxy.
     const target = new URL(audio.audioUrl);
     if (target.protocol !== "https:" || !hostAllowed(target.hostname)) return fail(`bad-target:${target.protocol}://${target.hostname}`);
     // LOOP GUARD (direct form): never redirect a `url=` request back to the
     // exact same url it already failed on.
-    const redirected = new URL(rebuildStreamUrl(audio.audioUrl, trackId, providerUrl, title, artist), request.url);
+    const redirected = new URL(rebuildStreamUrl(audio.audioUrl, trackId, providerUrl, title, artist, durationSec), request.url);
     const incomingUrlParam = new URL(request.url).searchParams.get("url");
     if (incomingUrlParam && incomingUrlParam === audio.audioUrl) return fail("same-dead-url");
     return NextResponse.redirect(redirected, 307);
@@ -159,12 +165,14 @@ function rebuildStreamUrl(
   providerUrl: string | null,
   title: string | null,
   artist: string | null,
+  durationSec: number | null = null,
 ): string {
   const params = new URLSearchParams({ url: audioUrl });
   if (trackId) params.set("tid", trackId);
   if (providerUrl) params.set("u", providerUrl);
   if (title) params.set("t", title);
   if (artist) params.set("a", artist);
+  if (durationSec && durationSec > 0) params.set("d", String(Math.round(durationSec)));
   return `/api/music/stream?${params.toString()}`;
 }
 
@@ -178,6 +186,8 @@ export async function GET(request: Request) {
   const title = searchParams.get("t");
   const artist = searchParams.get("a");
   const rawTarget = searchParams.get("url");
+  const dRaw = Number(searchParams.get("d"));
+  const durationSec = Number.isFinite(dRaw) && dRaw > 0 ? dRaw : null;
   let parsed: URL | null = null;
 
   const ytId = searchParams.get("yt");
@@ -198,7 +208,7 @@ export async function GET(request: Request) {
       // Re-resolve through the track registry / provider link instead —
       // naming the dead video id so the rescue can never bounce the
       // browser back to the same failed yt (redirect loop).
-      const recovered = await reResolve(request, trackId, providerUrl, title, artist, ytId);
+      const recovered = await reResolve(request, trackId, providerUrl, title, artist, ytId, durationSec);
       if (recovered) return recovered;
       return NextResponse.json({ error: "No clear audio available for this track" }, { status: 502 });
     }
@@ -215,36 +225,60 @@ export async function GET(request: Request) {
   if (!parsed || parsed.protocol !== "https:" || (!hostAllowed(parsed.hostname) && !engineTrusted)) {
     // Either an iOS media request touched only `tid` (SW bypassed), or the
     // url param is broken. Re-resolve from the permanent provider link.
-    const recovered = await reResolve(request, trackId, providerUrl, title, artist);
+    const recovered = await reResolve(request, trackId, providerUrl, title, artist, null, durationSec);
     if (recovered) return recovered;
     return NextResponse.json({ error: "A valid allow-listed audio url is required" }, { status: 403 });
   }
 
   const rangeHeader = request.headers.get("range");
-  let upstream: Response;
   // Bounded CONNECT: a dead upstream that HANGS (lenzo tunnels killed
   // mid-life sometimes never answer) must not hold this response open
   // forever — the element would sit silent with no error to recover from
   // (the exact "tapped again and it never played" stall). Abort only the
   // header wait; once headers arrive the body streams unbounded.
-  const connectCtl = new AbortController();
-  const connectTimer = setTimeout(() => connectCtl.abort(), 8000);
-  try {
-    upstream = await fetch(parsed.toString(), {
+  const fetchUpstream = (target: URL): Promise<Response> => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 8000);
+    return fetch(target.toString(), {
       headers: rangeHeader ? { Range: rangeHeader } : undefined,
       cache: "no-store",
-      signal: connectCtl.signal,
-    });
+      signal: ctl.signal,
+    }).finally(() => clearTimeout(timer));
+  };
+
+  let upstream: Response | null = null;
+  try {
+    upstream = await fetchUpstream(parsed);
   } catch {
-    const recovered = await reResolve(request, trackId, providerUrl, title, artist);
-    if (recovered) return recovered;
-    return NextResponse.json({ error: "Upstream audio unavailable" }, { status: 502 });
-  } finally {
-    clearTimeout(connectTimer);
+    upstream = null;
   }
-  if (!upstream.ok && upstream.status !== 206 || !upstream.body) {
-    // Signed url most likely expired mid-life — recover by provider link.
-    const recovered = await reResolve(request, trackId, providerUrl, title, artist);
+  // A yt-backed url that just failed may only need FRESH signed params —
+  // googlevideo links expire mid-life while the video itself is still
+  // fine. Force one re-mint for the SAME id before abandoning the video:
+  // re-resolving instead cannot heal this (the engine's pick memo hands
+  // back the same id, the failedYt guard bails, an expiry becomes a hard
+  // failure), and skipping the guard loops on the dead url forever.
+  if ((!upstream || !upstream.ok || !upstream.body) && ytId) {
+    const fresh = await engineYtAudio(ytId, true);
+    if (fresh && fresh.url.startsWith("https://")) {
+      try {
+        upstream = await fetchUpstream(new URL(fresh.url));
+      } catch {
+        upstream = null;
+      }
+    }
+  }
+  if (!upstream || !upstream.ok && upstream.status !== 206 || !upstream.body) {
+    // This video's audio just failed twice (memo url + forced re-mint).
+    // Mark it so the engine's picker, the rescue re-pick and the client's
+    // recovery resolve all skip it for a few minutes instead of handing it
+    // back — that repetition was the "loads 3 times, never plays" churn.
+    if (ytId) markYtStreamDead(ytId);
+    // Last resort: re-resolve through the track registry / provider link.
+    // Naming the dead video id (yt path) keeps the rescue from bouncing the
+    // browser back to the same failed yt — the 307-loop guard in reResolve
+    // turns that into an honest 502 the client's recovery ladder handles.
+    const recovered = await reResolve(request, trackId, providerUrl, title, artist, ytId, durationSec);
     if (recovered) return recovered;
     return NextResponse.json({ error: "Upstream audio unavailable" }, { status: 502 });
   }

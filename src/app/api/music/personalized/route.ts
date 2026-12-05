@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { slug } from "@/lib/api/normalizers";
 import { lenzoHome } from "@/lib/api/lenzoApi";
+import { engineSearchRaw } from "@/lib/server/spotifyEngine";
 import type { Artist, Track } from "@/types";
 
 /**
@@ -91,6 +92,31 @@ async function fetchGlobalReleases(): Promise<GlobalRelease[]> {
     const value = out.slice(0, 14);
     if (value.length) globalReleasesMemo = { at: Date.now(), value };
     return value;
+  } catch {
+    /* lenzo section down — the Spotify tag:new search below covers it */
+  }
+  // lenzo's browse-section can legitimately return zero sections (it did —
+  // its "new-releases" shelf went empty on their side). Spotify's own
+  // `tag:new` search filter IS the real new-releases feed: every album,
+  // EP and single dropped in the last two weeks, with true release types.
+  try {
+    const found = await engineSearchRaw("tag:new", 30);
+    const out2: GlobalRelease[] = [];
+    const seen2 = new Set<string>();
+    for (const a of found.albums) {
+      if (!a.name || seen2.has(a.id)) continue;
+      seen2.add(a.id);
+      out2.push({
+        id: `al_${slug(`${a.name}-${a.mainArtist}`)}`,
+        title: a.name,
+        artwork: a.image ?? "",
+        artist: a.mainArtist,
+        year: a.year ?? undefined,
+        type: a.type ?? undefined,
+      });
+    }
+    if (out2.length) globalReleasesMemo = { at: Date.now(), value: out2.slice(0, 14) };
+    return out2.slice(0, 14);
   } catch {
     return globalReleasesMemo?.value ?? [];
   }

@@ -556,6 +556,25 @@ export interface ResolvedViaLenzo {
 }
 
 /**
+ * Failure-triggered warm kicks, deduped per track (30s window): a lenzo
+ * stream 502 means their conversion for this track is cold/starting — the
+ * stream endpoint does not wait for the job. Kicking the warm job at that
+ * moment keeps lenzo converting server-side, so the next attempt (the
+ * client's leash retry ~14s later, or the user's next tap) finds a warm
+ * link instead of failing into the same cold window again. This is the
+ * difference between "plays after a long time" and "plays on the retry".
+ */
+const warmKicks = new Map<string, number>();
+
+function kickLenzoWarm(sp: string, q: string): void {
+  if (warmKicks.size > 200) warmKicks.clear();
+  const last = warmKicks.get(sp) ?? 0;
+  if (Date.now() - last < 30_000) return;
+  warmKicks.set(sp, Date.now());
+  void warmLenzoTrack(sp, q).catch(() => undefined);
+}
+
+/**
  * Resolve a Spotify track through lenzo-api's stream endpoint.
  * Probes the first bytes to confirm real audio before returning the URL.
  * Throws on failure so hedgedResolve falls through to the engine/backup.
@@ -574,6 +593,7 @@ export async function resolveViaLenzo(track: Track, quality = "256"): Promise<Re
   try {
     const res = await fetch(streamUrl, { headers: { Range: PROBE_RANGE }, signal: ctrl.signal });
     if (res.status !== 200 && res.status !== 206) {
+      if (res.status >= 500 || res.status === 429) kickLenzoWarm(sp, q);
       throw new Error(`lenzo stream ${res.status}`);
     }
     const type = (res.headers.get("content-type") || "").toLowerCase();

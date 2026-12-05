@@ -112,6 +112,12 @@ const RESULTS_KEY = "lenzo.search.results.v2";
 // Remembers the last page OPENED FROM search (an album/artist the user was
 // reading) so the dock's Search tab returns there, not to a fresh search.
 const SEARCH_TAB_KEY = "lenzo.search.tab";
+// The dock writes this just before its Link navigates to /search; the mount
+// below consumes it and PUSHES the saved page on top of the (cached) search
+// results — so back from the restored album returns to those results. TTL
+// keeps a stale flag (e.g. the dock tapped while already on /search, so no
+// navigation followed) from hijacking a later bare /search visit.
+const SEARCH_TAB_NAV_KEY = "lenzo.search.tab.nav";
 const RESULTS_TTL_MS = 10 * 60_000;
 
 interface CachedResults {
@@ -188,7 +194,21 @@ function SearchInner() {
     try {
       setLastQuery(sessionStorage.getItem(LASTQ_KEY) ?? "");
       setCached(readResultsCache());
+      // Dock-initiated return: paint the cached results first, then push
+      // the album/artist the user was reading on top — back from it lands
+      // back here, on the results, instead of on the page the dock was
+      // tapped from. Consumed on read and time-boxed so a leftover flag
+      // can never hijack a normal visit.
+      const navRaw = sessionStorage.getItem(SEARCH_TAB_NAV_KEY);
+      sessionStorage.removeItem(SEARCH_TAB_NAV_KEY);
+      if (navRaw && !params.get("q")) {
+        const nav = JSON.parse(navRaw) as { p?: string; at?: number };
+        if (nav?.p && typeof nav.at === "number" && Date.now() - nav.at <= 10_000) {
+          router.push(nav.p);
+        }
+      }
     } catch { /* private mode */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Recents record the thing actually opened — a played song, a visited
