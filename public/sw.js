@@ -25,6 +25,15 @@ const AUDIO_MAX_ENTRIES = 250;
 const NAV_CACHE = "lenzo-nav-v1";
 const NAV_MAX_ENTRIES = 60;
 
+/* Audio retention, controlled by the page (CACHE_MODE message):
+   "on"  — played songs are kept until the 250-entry cap evicts them.
+   "24h" — played songs are deleted 24h after they were stored (the age
+           is stamped on each entry as x-lenzo-cached-at). Tracks the user
+           explicitly DOWNLOADED (keepIds) are exempt in both modes. */
+let cacheMode = "24h";
+const keepIds = new Set();
+const RETENTION_MS = 24 * 60 * 60 * 1000;
+
 /* NO unconditional skipWaiting, NO clients.claim. When a new worker takes
    control mid-session, every in-flight response the previous worker was
    piping is orphaned — the live audio stream dies with the page still
@@ -37,6 +46,12 @@ self.addEventListener("message", (event) => {
   if (event.data && event.data.type === "SKIP_WAITING") {
     self.skipWaiting();
   }
+  if (event.data && event.data.type === "CACHE_MODE") {
+    cacheMode = event.data.mode === "on" ? "on" : "24h";
+    keepIds.clear();
+    for (const id of event.data.keep ?? []) keepIds.add(String(id));
+    event.waitUntil(purgeExpiredAudio());
+  }
 });
 
 self.addEventListener("activate", (event) => {
@@ -45,6 +60,7 @@ self.addEventListener("activate", (event) => {
       for (const name of await caches.keys()) {
         if (name !== AUDIO_CACHE && name !== NAV_CACHE) await caches.delete(name);
       }
+      await purgeExpiredAudio();
     })()
   );
 });
@@ -111,6 +127,29 @@ async function evictAudioIfNeeded() {
     if (extra <= 0) break;
     await cache.delete(key);
     extra -= 1;
+  }
+}
+
+/**
+ * 24h-mode purge: delete played songs older than a day (or stored before
+ * age stamping existed). Explicitly downloaded tracks are exempt — the
+ * page sends their ids with every CACHE_MODE message.
+ */
+async function purgeExpiredAudio() {
+  if (cacheMode !== "24h") return;
+  try {
+    const cache = await caches.open(AUDIO_CACHE);
+    for (const key of await cache.keys()) {
+      const url = new URL(key.url);
+      if (!url.pathname.startsWith(AUDIO_KEY_PREFIX)) continue;
+      const tid = decodeURIComponent(url.pathname.slice(AUDIO_KEY_PREFIX.length)).split("__")[0];
+      if (tid && keepIds.has(tid)) continue;
+      const hit = await cache.match(key);
+      const at = Number((hit && hit.headers.get("x-lenzo-cached-at")) || 0);
+      if (!at || Date.now() - at > RETENTION_MS) await cache.delete(key);
+    }
+  } catch {
+    /* best-effort — retention is a nicety, never a failure */
   }
 }
 
@@ -338,8 +377,16 @@ self.addEventListener("fetch", (event) => {
           store = live
             .then(async (full) => {
               if (full.ok && !full.headers.get("content-range")) {
-                await cache.put(key, full.clone());
+                // Stamp the stored copy with its age so the 24h retention
+                // mode can tell old entries from fresh ones. The page's
+                // copy stays untouched (the stamped response is built from
+                // a clone's body).
+                const clone = full.clone();
+                const stamped = new Headers(clone.headers);
+                stamped.set("x-lenzo-cached-at", String(Date.now()));
+                await cache.put(key, new Response(clone.body, { status: clone.status, headers: stamped }));
                 await evictAudioIfNeeded();
+                if (cacheMode === "24h") await purgeExpiredAudio();
               }
             })
             .catch(() => {});

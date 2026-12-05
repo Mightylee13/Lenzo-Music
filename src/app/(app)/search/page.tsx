@@ -147,6 +147,7 @@ function SearchInner() {
   const [typed, setTyped] = useState<string | null>(null);
   const [lastQuery, setLastQuery] = useState("");
   const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
+  const inputRef = useRef<HTMLInputElement>(null);
   const [focused, setFocused] = useState(false);
   const [cached, setCached] = useState<CachedResults | null>(null);
   const query = typed !== null ? typed : urlQuery || lastQuery;
@@ -353,6 +354,7 @@ function SearchInner() {
           <div className="flex items-center gap-2.5 rounded-pill border border-hairline bg-card px-4 py-3 focus-within:border-cyan/60">
             <SearchIcon className="size-5 shrink-0 text-muted" />
             <input
+              ref={inputRef}
               value={query}
               onChange={(e) => setTyped(e.target.value)}
               onFocus={() => setFocused(true)}
@@ -369,6 +371,9 @@ function SearchInner() {
                   setTyped("");
                   setLastQuery("");
                   setCached(null);
+                  // Keep the field focused so recent searches stay visible
+                  // right after clearing, like Spotify's search.
+                  requestAnimationFrame(() => inputRef.current?.focus());
                   try {
                     sessionStorage.removeItem(LASTQ_KEY);
                     sessionStorage.removeItem(RESULTS_KEY);
@@ -389,6 +394,7 @@ function SearchInner() {
       {debounced.length < 2 && (
         <SearchLanding
           items={recentItems}
+          focused={focused}
           onOpen={openRecentItem}
           onRemove={removeRecentItem}
           onClear={clearRecentItems}
@@ -577,11 +583,13 @@ function SuggestRowItem({ row, query, onCommit, onRecent }: { row: SuggestRow; q
 
 function SearchLanding({
   items,
+  focused,
   onOpen,
   onRemove,
   onClear,
 }: {
   items: RecentItem[];
+  focused: boolean;
   onOpen: (item: RecentItem) => void;
   onRemove: (item: RecentItem) => void;
   onClear: () => void;
@@ -606,7 +614,7 @@ function SearchLanding({
 
   return (
     <div className="flex flex-col gap-8">
-      {items.length > 0 && (
+      {focused && items.length > 0 && (
         <section>
           <div className="mb-2 flex items-center justify-between">
             <h2 className="text-lg font-bold text-ink">Recent searches</h2>
@@ -660,7 +668,7 @@ function SearchLanding({
           </div>
         </section>
       )}
-      {items.length === 0 && (
+      {(!focused || items.length === 0) && (
         <section>
           <h2 className="mb-3 text-lg font-bold text-ink">Browse all</h2>
           <GenreGrid />
@@ -807,8 +815,9 @@ function SearchResultsView({ results, query, tracks, onRecent }: { results: Sear
       artwork: a.image,
       round: true,
       href: `/artists/${a.id}`,
-      // Times 2 so the matching artist lands at the top of the list.
-      score: rel(a.name) * 2,
+      // A hair above an exact song match (130) so an artist query puts the
+      // artist in the Top result card, Spotify-style.
+      score: rel(a.name) + 5,
       order: order++,
     });
   }
@@ -832,10 +841,40 @@ function SearchResultsView({ results, query, tracks, onRecent }: { results: Sear
   const visible = best >= 90 ? rows.filter((r) => r.score > 10) : rows;
 
   // One hero "Top result", then ONE mixed list — strongest matches first,
-  // songs/albums/artists/playlists interleaved, no group headings.
+  // songs/albums/artists/playlists interleaved, no group headings. Score
+  // alone still clusters equal-scoring rows by kind (all songs, then all
+  // albums…), so rows are bucketed into score tiers and the kinds take
+  // turns inside each tier, in score order — the way Spotify interleaves.
   const currentIsPlaying = usePlayerStore((s) => s.isPlaying);
   const top = visible.find((r) => r.score >= 90) ?? null;
-  const list = visible.filter((r) => r.id !== top?.id);
+  const rest = visible.filter((r) => r.id !== top?.id);
+  const tierBuckets: Row[][] = [[], [], []];
+  for (const r of rest) {
+    if (r.score >= 110) tierBuckets[0].push(r);
+    else if (r.score >= 90) tierBuckets[1].push(r);
+    else tierBuckets[2].push(r);
+  }
+  const KIND_ORDER: Row["kind"][] = ["song", "album", "artist", "playlist"];
+  const list: Row[] = [];
+  for (const tier of tierBuckets) {
+    const buckets = new Map<Row["kind"], Row[]>();
+    for (const r of tier) {
+      const b = buckets.get(r.kind) ?? [];
+      b.push(r); // tier arrays arrive score-ordered, buckets keep that order
+      buckets.set(r.kind, b);
+    }
+    let added = true;
+    while (added) {
+      added = false;
+      for (const k of KIND_ORDER) {
+        const b = buckets.get(k);
+        if (b?.length) {
+          list.push(b.shift()!);
+          added = true;
+        }
+      }
+    }
+  }
 
   return (
     <div className="flex flex-col gap-7">

@@ -28,9 +28,10 @@ interface ArtistPayload {
 interface PersonalizedRow {
   id: string;
   title: string;
-  kind: "tracks" | "artists";
+  kind: "tracks" | "artists" | "albums";
   tracks?: Track[];
   artists?: Artist[];
+  albums?: Array<{ id: string; title: string; artwork: string; artist: string; year?: number; type?: string }>;
 }
 
 const memo = new Map<string, { at: number; value: { rows: PersonalizedRow[] } }>();
@@ -92,13 +93,25 @@ export async function GET(request: Request) {
     }
   };
 
+  // Per-artist slices sized for SMALL pick lists too: with one or two
+  // followed artists the old 2-tracks-per-artist slices never reached the
+  // row minimum and the shelves silently vanished. 5+4+deep per artist
+  // keeps one-artist users fully served and mixes well for many.
+  const releases: NonNullable<PersonalizedRow["albums"]> = [];
   for (const p of valid) {
     const tracks = (p.tracks ?? []).filter((t) => t && t.id && t.title);
-    if (!tracks.length) continue;
-    for (const t of rotate(tracks, day).slice(0, 2)) pushUnique(madeForYou, t);
-    for (const t of rotate(tracks, day).slice(2, 5)) pushUnique(recommended, t);
-    for (const t of rotate(tracks, day + 3).slice(0, 12)) pushUnique(deeperCuts, t);
+    if (tracks.length) {
+      for (const t of rotate(tracks, day).slice(0, 5)) pushUnique(madeForYou, t);
+      for (const t of rotate(tracks, day).slice(5, 9)) pushUnique(recommended, t);
+      for (const t of rotate(tracks, day + 3).slice(0, 12)) pushUnique(deeperCuts, t);
+    }
+    for (const al of p.albums ?? []) {
+      if (al && al.id && al.title && al.artwork) {
+        releases.push({ id: al.id, title: al.title, artwork: al.artwork, artist: al.artist, year: al.year, type: al.type });
+      }
+    }
   }
+  releases.sort((a, b) => (Number(b.year) || 0) - (Number(a.year) || 0));
 
   const picked = new Set(ids);
   const fansAlsoLike: Artist[] = [];
@@ -116,10 +129,15 @@ export async function GET(request: Request) {
       [
         { id: "made-for-you", title: "Made for you", kind: "tracks", tracks: madeForYou.slice(0, 20) },
         { id: "recommended-today", title: "Recommended for today", kind: "tracks", tracks: recommended.slice(0, 20) },
+        { id: "recent-releases", title: "Recent releases", kind: "albums", albums: releases.slice(0, 14) },
         { id: "more-of-what-you-like", title: "More of what you like", kind: "tracks", tracks: deeperCuts.slice(0, 20) },
         { id: "fans-also-like", title: "Fans also like", kind: "artists", artists: fansAlsoLike.slice(0, 14) },
       ] as PersonalizedRow[]
-    ).filter((r) => (r.kind === "tracks" ? (r.tracks?.length ?? 0) >= 4 : (r.artists?.length ?? 0) >= 2)),
+    ).filter((r) =>
+      r.kind === "tracks" ? (r.tracks?.length ?? 0) >= 4
+      : r.kind === "albums" ? (r.albums?.length ?? 0) >= 3
+      : (r.artists?.length ?? 0) >= 2
+    ),
   };
 
   if (value.rows.length) memo.set(cacheKey, { at: Date.now(), value });

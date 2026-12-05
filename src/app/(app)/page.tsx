@@ -52,9 +52,10 @@ interface LenzoHomeFeed {
 interface PersonalizedRow {
   id: string;
   title: string;
-  kind: "tracks" | "artists";
+  kind: "tracks" | "artists" | "albums";
   tracks?: Track[];
   artists?: Artist[];
+  albums?: Album[];
 }
 
 export default function HomePage() {
@@ -146,6 +147,22 @@ export default function HomePage() {
                   title={track.title}
                   subtitle={track.artist}
                   onPlay={() => usePlayerStore.getState().playTrack(track, row.tracks ?? [])}
+                />
+              </Tile>
+            ))}
+          </Section>
+        ) : row.kind === "albums" && row.albums?.length ? (
+          <Section key={row.id} title={row.title}>
+            {row.albums.map((al) => (
+              <Tile key={al.id}>
+                <MediaCard
+                  artwork={al.artwork}
+                  seed={al.id}
+                  label={al.title}
+                  title={al.title}
+                  subtitle={`${al.artist}${al.year ? ` · ${al.year}` : ""}`}
+                  badge={albumTypeLabel(al.type)}
+                  href={`/albums/${al.id}`}
                 />
               </Tile>
             ))}

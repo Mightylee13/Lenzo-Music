@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Moon, Palette } from "lucide-react";
 import { apiGet } from "@/lib/client/fetcher";
+import { useCacheMode, setCacheMode } from "@/lib/client/cachePref";
 import { useSession } from "@/lib/store/session";
 import { useUi } from "@/lib/store/ui";
 import type { UserSettings } from "@/types";
@@ -132,6 +133,7 @@ export default function SettingsPage() {
           </Field>
           <Toggle label="Normalize volume" checked={settings.normalizeVolume} onChange={(v) => save({ normalizeVolume: v })} />
           <Toggle label="Autoplay similar songs when the queue ends" checked={settings.autoplay} onChange={(v) => save({ autoplay: v })} />
+          <CacheModeToggle />
         </div>
       </section>
 
@@ -206,5 +208,26 @@ function Toggle({ label, checked, onChange }: { label: string; checked: boolean;
         <span className={`absolute top-0.5 size-5 rounded-full bg-white shadow transition-transform ${checked ? "translate-x-[1.375rem]" : "translate-x-0.5"}`} />
       </span>
     </button>
+  );
+}
+
+/** Songs you play are stored on this device by the service worker. This
+    toggle decides how long they stay: saved until cleared, or 24 hours. */
+function CacheModeToggle() {
+  const mode = useCacheMode();
+  const saved = mode === "on";
+  return (
+    <div className="flex flex-col gap-1.5">
+      <Toggle
+        label="Save the songs I play on this device"
+        checked={saved}
+        onChange={(v) => setCacheMode(v ? "on" : "24h")}
+      />
+      <p className="text-xs text-muted">
+        {saved
+          ? "Songs stay saved for instant replay and offline listening, until you clear them."
+          : "Songs you play are kept for 24 hours for instant replay, then removed. Songs you download always stay."}
+      </p>
+    </div>
   );
 }

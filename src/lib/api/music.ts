@@ -679,6 +679,33 @@ export async function searchAll(query: string): Promise<SearchResults> {
 
     scored.sort((a, b) => b.score - a.score || a.i - b.i);
     const ranked = scored.map((s) => s.t);
+
+    // Same-named duplicates: a catalogue stub (built from track artwork, so
+    // its "artist photo" is an album cover) and the REAL artist profile
+    // from lenzo often share a name — the stub then leads the artist list
+    // with the wrong picture and contradicts the artist page. Fold each
+    // stub into its same-named profile artist (profile = artist-photo image
+    // class ab676161… or a real Spotify artist id); the profile's id and
+    // image are exactly what the artist page shows, keeping search and
+    // pages united.
+    const byName = new Map<string, SearchResults["artists"][number]>();
+    for (const a of [...derived.values()]) {
+      const key = slug(a.name);
+      if (!key) continue;
+      const existing = byName.get(key);
+      if (!existing) {
+        byName.set(key, a);
+        continue;
+      }
+      const profileOf = (x: SearchResults["artists"][number]) =>
+        /ab676161/.test(x.image ?? "") || x.id.startsWith("ar_sp_") ? 1 : 0;
+      const better = profileOf(a) > profileOf(existing) ? a : existing;
+      const worse = better === a ? existing : a;
+      scores.set(better.id, (scores.get(better.id) ?? 0) + (scores.get(worse.id) ?? 0));
+      derived.delete(worse.id);
+      byName.set(key, better);
+    }
+
     const uniqueArtists = [...derived.values()]
       .sort((a, b) => (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0))
       .slice(0, 12);

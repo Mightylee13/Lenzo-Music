@@ -2,6 +2,8 @@
 
 import { useEffect } from "react";
 import { usePlayerStore } from "@/lib/store/player";
+import { useSession } from "@/lib/store/session";
+import { pushCacheModeToWorker } from "@/lib/client/cachePref";
 
 /* ============================================================
    SERVICE WORKER BOOT — registers the device audio cache and
@@ -49,6 +51,17 @@ export default function ServiceWorkerBoot() {
           registration = reg;
           promoteIfIdle();
           reg.addEventListener("updatefound", promoteIfIdle);
+          // Hand the worker the retention preference (24h vs saved) and
+          // the exempt download ids. Re-sent on every (re)connect — the
+          // worker forgets its memory whenever the browser stops it.
+          const syncCacheMode = () => {
+            const w = window as unknown as { __lenzoDownloadIds?: string[] };
+            w.__lenzoDownloadIds = useSession.getState().library.downloads.map((t) => t.id);
+            void pushCacheModeToWorker();
+          };
+          syncCacheMode();
+          navigator.serviceWorker.addEventListener("controllerchange", syncCacheMode);
+          window.addEventListener("lenzo-cache-mode-changed", syncCacheMode);
         })
         .catch(() => {
           /* best-effort — playback still works without the cache */

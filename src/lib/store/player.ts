@@ -72,6 +72,85 @@ interface PlayerState {
 let audio: HTMLAudioElement | null = null;
 let resolveToken = 0;
 let failureStreak = 0;
+/** The one-time iOS gesture unlock is wired once per page load. */
+let unlockWired = false;
+
+/**
+ * A 0.15s silent WAV, built in memory. WebKit (iPhone Safari AND the
+ * standalone PWA) only allows programmatic play() on a media element
+ * after a USER gesture has played that element once. Every start here
+ * happens after an async resolve, so on a fresh PWA launch the first tap
+ * could stay silent forever and even the control center had nothing to
+ * resume. The first pointer gesture anywhere (while the player is idle)
+ * plays this silent clip inside the gesture itself — priming the ONE
+ * app element so every later programmatic start, control-center resume
+ * and auto-advance is allowed.
+ */
+function createSilentWavUrl(): string {
+  try {
+    const rate = 8000;
+    const count = Math.floor(rate * 0.15);
+    const buffer = new ArrayBuffer(44 + count * 2);
+    const view = new DataView(buffer);
+    const write = (offset: number, text: string) => {
+      for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+    };
+    write(0, "RIFF");
+    view.setUint32(4, 36 + count * 2, true);
+    write(8, "WAVE");
+    write(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    write(36, "data");
+    view.setUint32(40, count * 2, true);
+    return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+  } catch {
+    return "";
+  }
+}
+
+/** Prime the element for programmatic playback (see createSilentWavUrl). */
+function wireIosUnlock(): void {
+  if (unlockWired || typeof document === "undefined") return;
+  unlockWired = true;
+  const silentUrl = createSilentWavUrl();
+  if (!silentUrl) return;
+  const unlock = () => {
+    const s = usePlayerStore.getState();
+    // Real audio owns the element (playing, paused with a track, or
+    // resolving) — it is already unlocked by its own user gesture.
+    if (s.current || s.status === "resolving") return;
+    const target = audio;
+    if (!target || target.src) return;
+    target.muted = true;
+    target.src = silentUrl;
+    const finish = () => {
+      if (usePlayerStore.getState().current) {
+        // A real track started while the unlock was pending — its src is
+        // live, hands off without touching anything but the mute flag.
+        target.muted = false;
+        return;
+      }
+      try {
+        target.pause();
+        target.muted = false;
+        target.removeAttribute("src");
+        target.load();
+      } catch { /* detached */ }
+    };
+    const pr = target.play();
+    if (pr && typeof pr.then === "function") pr.then(finish, finish);
+    else finish();
+  };
+  // Capture phase so the unlock runs before whatever the tap targets.
+  document.addEventListener("pointerdown", unlock, { capture: true });
+}
+
 const resolvedCache = new Map<string, ResolvedAudio>();
 /** Cap resolution cache so long listening sessions can't grow it unbounded. */
 const RESOLVED_CACHE_MAX = 120;
@@ -163,6 +242,14 @@ function coldStartCheck(track: Track, pass: 1 | 2): void {
   if (!el || !el.src) return;
   if (el.readyState >= 3 || (!el.paused && el.currentTime > 0)) return; // audio is flowing
   if (pass === 1 && !coldRequeued) {
+    if (el.readyState >= 2) {
+      // Data IS arriving — a reload would just re-download the same bytes
+      // (the "song loads three times before it plays" complaint). Skip the
+      // re-request and let pass 2 decide whether a fresh source is needed.
+      coldRequeued = true;
+      coldStartTimer = setTimeout(() => coldStartCheck(track, 2), 8000);
+      return;
+    }
     // Tap-2 behavior: re-request the same URL — edges that were cold are
     // usually warm by now, and this costs nothing upstream.
     coldRequeued = true;
@@ -214,7 +301,10 @@ function armStallWatchdog(el: HTMLAudioElement): void {
     stallTimer = null;
     const s = usePlayerStore.getState();
     if (s.seeking) return;
-    if (Date.now() - userPauseAt < 2000) return; // user just paused — leave it
+    // A user-ordered pause (in-app or control center) is absolute: no
+    // watchdog may auto-resume it. resume() clears the stamp when the
+    // user plays again.
+    if (userPauseAt) return;
     const pos = el.currentTime || 0;
     const madeProgress = lastWatchdogPos < 0 || Math.abs(pos - lastWatchdogPos) > 0.25;
     lastWatchdogPos = pos;
@@ -745,7 +835,17 @@ function installMediaSessionHandlers() {
         if (s.current) void startTrack(s.current, s.queue, s.index, a.currentTime || 0);
       }, 6000);
     }],
-    ["pause", () => audio?.pause()],
+    ["pause", () => {
+      // A control-center pause is a USER pause. Stamping it here is what
+      // keeps the song paused: unstamped, the element's pause listener
+      // reads the pause as a system stall and auto-resumes — the "I have
+      // to tap pause three times before it stays paused" bug.
+      userPauseAt = Date.now();
+      clearColdStart();
+      disarmStallWatchdog();
+      cancelKickFallback();
+      audio?.pause();
+    }],
     ["seekto", (details) => {
       const t = (details as { seekTime?: number }).seekTime;
       if (typeof t === "number") st().seek(t);
@@ -901,7 +1001,12 @@ async function startTrack(
     // long background pause (expired signed CDN links play silence while
     // the frozen PWA can't re-resolve), and replays start instantly.
     let resolved: ResolvedAudio;
-    const cachedLocal = await offlineStreamSource(track);
+    // The device-cache lookup only runs when the RESOLVER is unreachable:
+    // online, the stream proxy serves the same stored bytes by itself
+    // (the service worker answers /api/music/stream?tid=… from its cache).
+    // Skipping the lookup online removes an await from every track start —
+    // auto-advance needs the swap as close to the ended event as possible.
+    const cachedLocal = isOffline() ? await offlineStreamSource(track) : null;
     if (cachedLocal) {
       resolved = {
         audioUrl: cachedLocal,
@@ -1059,6 +1164,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     audio = el;
     if (!el) return;
     el.volume = get().volume;
+    wireIosUnlock();
 
     // Cold restart: iOS threw the backgrounded PWA away, or the router
     // fell back to a full page load — bring the last song back. When the
@@ -1139,7 +1245,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       // tapping pause then play. Auto-resume once, briefly. Bounded so a
       // stubborn system pause never becomes a play/pause fight.
       if (el.ended || usePlayerStore.getState().seeking) return;
-      if (Date.now() - userPauseAt < 1200) return;
+      // A USER pause (in-app or control center) sets userPauseAt and only
+      // resume() clears it — while it is set, the song stays paused. The
+      // old 1.2s window let a scheduled auto-resume fire after the user
+      // had been paused for a while, un-pausing their pause.
+      if (userPauseAt) return;
       if (autoResumes >= MAX_AUTO_RESUMES) return;
       autoResumes++;
       setTimeout(() => {
@@ -1267,6 +1377,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // listener uses this to tell user pauses from system stall-pauses.
     userPauseAt = Date.now();
     clearColdStart(); // a pause the user asked for must not be fought
+    disarmStallWatchdog(); // a running watchdog must never re-play it
     audio?.pause();
     set({ isPlaying: false, status: "paused" });
     saveSessionSnapshot(true);
@@ -1284,14 +1395,34 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     }
     const position = audio.currentTime || 0;
     const { current: track, queue, index } = state;
+    // Safari can leave a post-pause play() pending FOREVER (empty buffer +
+    // dead connection): the button clicks, nothing happens, no error ever
+    // fires. If "playing" hasn't happened within 6s, force a fresh source
+    // at the same position instead of leaving the song dead.
+    let started = false;
+    const onPlaying = () => { started = true; };
+    audio.addEventListener("playing", onPlaying, { once: true });
+    const pendingTimer: ReturnType<typeof setTimeout> = setTimeout(() => {
+      audio?.removeEventListener("playing", onPlaying);
+      const now = usePlayerStore.getState();
+      if (started || !now.current || now.isPlaying || now.seeking) return;
+      if (now.current.id !== track.id) return;
+      void startTrack(track, queue, index, position, { forceFreshResolve: true });
+    }, 6000);
     audio.play()
-      .then(() => set({ isPlaying: true, status: "playing", error: null }))
+      .then(() => {
+        clearTimeout(pendingTimer);
+        audio?.removeEventListener("playing", onPlaying);
+        set({ isPlaying: true, status: "playing", error: null });
+      })
       .catch(() => {
         // The signed CDN URL expired while the app was in the background.
         // Some mobile browsers report this as a play() rejection without an
         // element error event — recover by fully re-resolving the SAME track
         // at the same position (a genuinely fresh source, never the memoised
         // dead url) instead of silently staying paused.
+        clearTimeout(pendingTimer);
+        audio?.removeEventListener("playing", onPlaying);
         void startTrack(track, queue, index, position, { forceFreshResolve: true });
       });
   },
